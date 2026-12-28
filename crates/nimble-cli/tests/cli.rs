@@ -115,9 +115,32 @@ fn ownership_examples_check_and_execute_with_move_diagnostics() {
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(stdout, "NimbleNimble22");
 
+    let (code, stdout, stderr) = nimble(&["run", "ownership-partial-move.nimble"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "Nim12");
+
     let (code, stdout, stderr) = nimble(&["check", "ownership-invalid-move.nimble"]);
     assert_eq!(code, 1);
     assert!(stdout.is_empty());
     assert!(stderr.contains("use of moved value"), "{stderr}");
     assert!(stderr.contains("value was moved here"), "{stderr}");
+
+    let (code, stdout, stderr) = nimble(&["check", "ownership-invalid-partial-move.nimble"]);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("partially moved aggregate"), "{stderr}");
+    assert!(stderr.contains("field was moved here"), "{stderr}");
+
+    let (code, stdout, stderr) = nimble(&["run", "lifetime-last-use.nimble"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "78");
+
+    let (code, stdout, stderr) = nimble(&["check", "lifetime-still-borrowed.nimble"]);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.contains("cannot mutate a value while it is borrowed"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("borrow is active here"), "{stderr}");
 }

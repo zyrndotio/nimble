@@ -1,88 +1,217 @@
 # Phase 5: Ownership and borrowing
 
-## Compiler pass
+Nimble's ownership checks are a compiler-enforced safety layer. A value has
+one owner unless its type is Copy; moving transfers that ownership. Borrows
+provide temporary access without transferring ownership. These rules currently
+apply to the compiler's supported source pipeline; they do not define resource
+destruction or runtime borrow checking.
 
-Ownership analysis runs after the existing semantic checker has resolved names
-and types. It consumes the AST together with `AnalysisInfo`, using declaration
-spans as stable local identities. It does not repeat type inference or name
-resolution. `nimble check`, IR compilation, bytecode compilation, and VM runs
-all use this check through the shared semantic entry point.
+## Analysis and identity
 
-The pass tracks each local's live, moved, or maybe-moved state and the source
-location of its last move. It tracks loans by referent declaration and borrower
-binding. Conditional branches analyze independent copies of state and join
-them conservatively. A value is live after a join only when it is live on both
-continuing paths; reinitializing it on each path restores a live state. Loops
-iterate the state transfer to a fixed point, including the back edge and the
-zero-iteration path. Early-returning branches do not contribute a continuing
-state.
+Ownership analysis runs only after semantic analysis succeeds. It consumes the
+AST together with `AnalysisInfo`, using resolved declaration spans as local
+identities and semantic expression types as type facts. It does not resolve
+names or infer types again. Each function is checked with local state for
+initialization/moves, partial struct-field moves, and active loans.
 
-## Initial ownership rules
+Branch bodies are checked from cloned incoming states. Joins preserve a move
+when every continuing path moves the value and mark it maybe-moved when only
+some paths do. Reinitialization on every path restores availability. Loops
+include the zero-iteration path and iterate their state transfer over the back
+edge. Early-returning paths do not join a continuing path.
+If a reference local has different referents on incoming paths, its joined
+state is marked ambiguous and later use is rejected until it is assigned a
+known referent again.
 
-`Integer`, `Float`, `Boolean`, `Character`, `Unit`, integer ranges, and shared
-references (`&T`) are Copy in this initial model. `Text`, lists, maps, arrays,
-structs, enums, and mutable references (`&mut T`) are Move-only. Copy values may
-be read repeatedly. Reading a Move-only local in a
-value context transfers it; later reads, moves, or borrows are errors until a
-mutable binding is assigned a new value. Assignment to a moved mutable binding
-reinitializes it. Function arguments transfer Move-only values to the callee;
-returning one transfers it to the caller. `console.write` borrows its display
-argument and does not consume it.
+## Copy and move-only types
 
-Aggregate ownership is conservative. Moving a non-Copy field or indexed value
-moves the containing local as a whole; partial moves are not represented. A
-non-Copy element cannot be extracted through a reference. Struct and collection
-construction transfer their owned inputs. Iterating a Move-only collection
-consumes it; iteration over Copy element types is supported.
+The current Copy types are `Integer`, `Float`, `Boolean`, `Character`, `Unit`,
+`Range<T>` when `T` is Copy, and shared references `&T`. These values may be
+read repeatedly. `Text`, lists, maps, arrays, structs, enums, and mutable
+references `&mut T` are Move-only. No user-defined Copy trait exists.
+
+Using a Move-only local in a value context transfers it. A moved local cannot
+be read, borrowed, or moved again. Assigning a complete new value to a mutable
+local reinitializes it. Function parameters of Move-only types take ownership;
+returning an owned value transfers it to the caller. `console.write` borrows
+its argument for the call and does not consume it.
+
+Struct fields are tracked independently when reached through a local struct
+place. Moving a non-Copy field leaves unrelated fields available. Reading the
+moved field again is rejected. Using the containing struct, or a nested
+aggregate that contains a moved field, as a whole is rejected as incomplete.
+Assigning the moved field restores that field; assigning the whole mutable
+local restores the complete aggregate. Nested named struct fields are
+supported. Enum values remain whole-value moves because the active variant
+payload is not represented in the ownership state. Dynamic collection/array
+indices also remain whole-value moves because an index expression is not a
+stable element identity. Moving a non-Copy value through a reference is
+rejected. The ownership pass accepts field reinitialization, but the current
+IR lowering still rejects field/index assignment, so such a program can pass
+`check` but cannot yet be lowered for execution.
+
+```nimble
+type Person { name: Text, age: Integer }
+
+fn main() {
+    var person = Person { name: "Ari", age: 12 }
+    let name = person.name
+    console.write(person.age)  # valid: the age field is unaffected
+    person.name = "Bea"       # valid: reinitializes the moved field
+    console.write(person.name)
+}
+```
+
+Using `person` as a whole value between the move and reinitialization is an
+error. So is a second read of `person.name` before it is restored.
 
 ## Borrowing and lifetimes
 
-`&T` permits multiple shared loans. `&mut T` permits an exclusive loan. While
-shared loans are active, direct writes, mutable borrows, and moves are rejected.
-While an exclusive loan is active, direct reads, writes, moves, and new borrows
-are rejected. Access through the reference that owns the loan is permitted,
-subject to the existing type check that prevents writes through `&T`.
+`&T` creates a shared loan. Several shared loans may coexist, and they prevent
+direct mutation or moving of the referent. `&mut T` creates an exclusive loan;
+it conflicts with every other loan and with direct access that could alias it.
+Access through the reference that owns a loan is permitted. The existing type
+checker independently disallows writes through `&T`. Mutable references are
+Move-only and cannot be aliased by copying or assigning the reference.
 
-Borrowed references stored in local bindings live to the end of their lexical
-scope. This is intentionally conservative: the first implementation does not
-end a loan at its last textual use. Inner-scope loans end at that scope's exit.
-The checker rejects a reference binding that would outlive a local referent.
-Direct references may be passed to functions. A function may return a direct
-reference parameter; the compiler records that parameter relation for the
-caller's lifetime check. Returning a reference to a local is rejected.
+The compiler computes reference liveness backward over the supported
+structured control flow. Each statement records reference locals live before
+and after it. A loan remains active while its holder is live, including when
+that reference is used to derive another live reference. Once the last
+reachable use has passed, the associated loan expires. The loan is still
+active during the statement containing its last use.
 
-References nested in aggregates or collection types, references in global
-storage, and reference-returning calls whose returned parameter cannot be
-identified are rejected. Lifetimes remain inferred; there is no lifetime
-annotation syntax.
+Branch liveness unions the references needed by each reachable successor.
+Before analyzing a branch body, the checker prunes loans that are dead on that
+specific branch. A use on one branch therefore does not keep a loan active on
+an unrelated branch, while a use after the join keeps it live on every
+continuing path. Early-return paths contribute their own uses but do not make
+loans live on a continuing path. If a reference has different possible
+referents at a join, its origin is marked ambiguous and later use is rejected
+until it is assigned a known referent.
 
-## Initialization, cleanup, and runtime
+Loop liveness iterates the body/back-edge transfer to a fixed point, including
+uses in the loop condition, and retains the zero-iteration exit path. The
+ownership-state loop also iterates until equivalent states are reached; if a
+repeated non-equivalent state is detected, analysis reports a diagnostic
+rather than silently accepting the loop. This analysis does not use
+source-order last-use guesses.
 
-Every current Nimble local declaration requires an initializer, so there is no
-uninitialized-local syntax yet. The ownership pass tracks move state and
-reinitialization; the IR validator independently checks definite initialization
-for its lowered locals.
+Each active loan stores its referent declaration, shared/mutable kind,
+creation span, borrower binding (when stored), and parent reference binding
+for derived borrows. The creation span and holder distinguish static loan
+sites; a loop iteration reuses its static site in the dataflow state. A live
+derived reference keeps the parent reference's loan active transitively.
 
-This phase does not add Nimble destructors or deterministic scope destruction.
-The current VM stores aggregate values in Rust-owned frame/register/local slots;
-Rust drops those values when the host values/frames are dropped. That behavior
-is an implementation detail, not a Nimble resource-lifetime guarantee. Explicit
-cleanup instructions and destructor semantics remain future work.
+Lexical scopes remain a separate lifetime boundary. A reference stored in a
+longer-lived local is rejected when its referent leaves scope even if the
+reference happens to be dead at that point. This keeps assignment and
+reference escape rules stable independently of whether a later optimization
+could erase the dead value.
 
-## Diagnostics and known limits
+References can be passed as direct function parameters. A function can return
+a direct reference parameter when all its reference return paths identify the
+same parameter; this relation is checked at call sites. Returning a reference
+to a local or to a temporary is rejected. Global reference storage and
+references nested in structs, enum payloads, arrays, lists, maps, or ranges
+remain prohibited. This avoids an incomplete lifetime model where aggregate
+mutation, replacement, or collection reallocation could invalidate a stored
+reference. Globals have no caller-owned lifetime to tie a reference to, so
+global references remain prohibited.
 
-Ownership diagnostics are type-category diagnostics with the invalid use span,
-the originating move/borrow/declaration as a note when available, and a
-suggestion where practical. The analyzer relies on semantically valid input and
-is run only after ordinary type errors are clear.
+```nimble
+fn identity(value: &Integer) -> &Integer {
+    give value
+}
 
-Known limits are explicit: partial moves are whole-value moves; reference
-lifetimes are lexical for local bindings; references cannot be stored in
-aggregates or globals; global ownership transfer is not supported; mutable
-references cannot be copied into another binding; and uninitialized declarations
-are not part of the current grammar. These restrictions are enforced rather
-than silently accepted. The VM's existing reference representation is not a
-borrow checker and does not independently enforce static ownership.
+fn main() {
+    var number = 7
+    let view = identity(&number)
+    console.write(*view)
+}
+```
 
-Phase 5 does not implement destructors, a new allocator, runtime borrow checks,
-relationship behavior, reactive updates, async execution, or a native backend.
+After a last use, direct access is permitted in the same scope:
+
+```nimble
+fn main() {
+    var number = 7
+    let view = &number
+    console.write(*view)
+    number = 8
+}
+```
+
+If `view` is used after the assignment, the assignment is rejected because
+the shared loan is still live:
+
+```nimble
+fn main() {
+    var number = 7
+    let view = &number
+    number = 8
+    console.write(*view)  # error: shared borrow is still needed
+}
+```
+
+Returning `&local`, storing it in an aggregate, or keeping a reference past
+the referent's lexical scope is rejected. Lifetime annotations are not part of
+the language syntax.
+
+## Initialization
+
+Every local binding currently requires an initializer. There is no
+uninitialized-local syntax, so the analyzer begins each binding in the
+initialized state and tracks subsequent moves and reinitialization. This
+avoids adding a new declaration form before definite-initialization behavior
+is specified across branch joins, early returns, and loops. If uninitialized
+locals are introduced later, they must use a distinct `Uninitialized` state
+and be accepted only when every reaching path initializes the value before
+read. Moved values must not count as initialized.
+
+## Cleanup and destruction
+
+Nimble does not currently specify deterministic destruction, user-defined
+destructors, or scope cleanup instructions. Rust drops the VM's internal host
+values when their host containers are dropped, but that is not a Nimble
+resource-lifetime promise and must not be relied on by Nimble programs.
+
+The design direction for a future cleanup phase is lexical cleanup in reverse
+initialization order on normal scope exit, early return, and loop exit. A
+partially moved struct would clean up only its still-owned fields, and cleanup
+would not access moved fields. User-defined destructors should remain deferred
+until their effects, panic behavior, and interaction with borrowing can be
+specified. No cleanup guarantee is made until the compiler and VM implement
+and test these paths explicitly.
+
+## Compiler and VM boundary
+
+Source compilation invokes ownership analysis before IR lowering, bytecode
+generation, or VM execution. Therefore programs accepted through `check`,
+`ir`, `bytecode`, and `run` share the same static ownership gate. IR and
+bytecode validators check their own structural and type invariants. The VM is
+not a borrow checker and does not independently reconstruct source ownership
+state; callers must not treat arbitrary hand-built IR/bytecode as having passed
+source ownership analysis. Runtime values are Rust-owned implementation
+objects, not a specification of Nimble's future ownership representation.
+
+## Diagnostics and remaining limits
+
+Ownership diagnostics identify the invalid operation, point back to a move or
+active borrow when available, explain the conflict, and suggest a repair.
+Current deliberate restrictions are:
+
+- enum payloads and dynamic collection/array elements are not partially moved;
+- field/index assignment is not yet supported by IR lowering, despite field
+  reinitialization being checked by the ownership pass;
+- last-use precision applies to local reference loans, while storing a
+  reference beyond the referent's lexical scope remains rejected;
+- references cannot be stored in aggregates, collections, or globals;
+- reference-return summaries support one identifiable direct reference
+  parameter, not arbitrary relationships between inputs and outputs;
+- local bindings cannot be declared without an initializer;
+- Nimble-level deterministic cleanup and destructors are not implemented.
+
+Unsupported ownership cases are diagnosed rather than treated as safe. Phase 5
+does not implement runtime borrow checks, relationship behavior, reactive
+updates, async execution, or a native backend.
