@@ -1,15 +1,27 @@
 # Nimble
 
-Phases 1 and 2: compiler front end and semantic analysis. Requires Rust 1.75+; no third-party crates.
+Nimble is a statically typed language built around Relationship-Oriented
+Programming. The repository contains a compiler front end, semantic analysis,
+typed intermediate representation, deterministic in-memory bytecode generation,
+and an initial bytecode virtual machine. Requires Rust 1.75+; no third-party
+crates.
 
 ```bash
 cargo test
 cargo run -p nimble-cli -- check examples/hello.nimble
+cargo run -p nimble-cli -- ir examples/hello.nimble
+cargo run -p nimble-cli -- bytecode examples/hello.nimble
+cargo run -p nimble-cli -- run examples/hello.nimble
 cargo install --path crates/nimble-cli   # then: nimble check hello.nimble
 ```
 
-`nimble check` parses, resolves names and type checks. It does not yet check
-ownership or borrowing. Type and conversion rules: `docs/phase2-semantics.md`.
+`nimble check` parses, resolves names and type checks. `nimble ir` prints
+validated typed IR. `nimble bytecode` prints verified bytecode, and `nimble run`
+executes it in the Nimble VM. Unsupported constructs produce diagnostics.
+Ownership checking, borrowing analysis, relationship behavior, and asynchronous
+execution are not implemented. See [Phase 4 architecture](docs/phase4-bytecode.md)
+for VM scope and limitations. Type and conversion rules:
+`docs/phase2-semantics.md`.
 
 Layout: `crates/nimble-compiler` (lexer, parser, AST,
 semantic analysis, diagnostics) and
