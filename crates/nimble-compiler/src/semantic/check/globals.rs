@@ -1,0 +1,153 @@
+//! Module-level `const`, `let` and `var`, checked in dependency order.
+use super::{Checker, Node};
+use crate::ast::*;
+use crate::diagnostic::Diagnostic;
+use crate::semantic::collect::Env;
+use crate::semantic::symbols::Global;
+use crate::semantic::types::Ty;
+use std::collections::HashSet;
+
+/// Checks every initializer and returns what each one refers to.
+pub fn check_globals(
+    program: &Program,
+    env: &mut Env,
+    errors: &mut Vec<Diagnostic>,
+) -> Vec<Vec<Node>> {
+    let bindings: Vec<&Binding> = program
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Binding(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    let needs: Vec<Vec<usize>> = bindings
+        .iter()
+        .map(|b| dependencies(&b.value, env))
+        .collect();
+
+    // Depth-first ordering with an explicit stack, so long chains cannot overflow.
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        New,
+        Open,
+        Done,
+    }
+    let mut state = vec![State::New; bindings.len()];
+    let mut uses = vec![Vec::new(); bindings.len()];
+    for root in 0..bindings.len() {
+        let mut stack = vec![(root, 0)];
+        while let Some((index, next)) = stack.pop() {
+            if state[index] == State::Done || (next == 0 && state[index] == State::Open) {
+                continue;
+            }
+            state[index] = State::Open;
+            if let Some(&dependency) = needs[index].get(next) {
+                stack.push((index, next + 1));
+                match state[dependency] {
+                    State::New => stack.push((dependency, 0)),
+                    State::Open => {
+                        let name = &bindings[dependency].name;
+                        errors.push(
+                            Diagnostic::name(
+                                format!("cyclic definition of `{}`", name.name),
+                                name.span,
+                            )
+                            .help("a value cannot depend on itself"),
+                        );
+                        env.values[dependency].ty.get_or_insert(Ty::Error);
+                    }
+                    State::Done => {}
+                }
+            } else {
+                uses[index] = check_one(index, bindings[index], env, errors);
+                state[index] = State::Done;
+            }
+        }
+    }
+    uses
+}
+
+/// Rejects `let a = g()` where `g` reads `a`. Direct cycles between values are
+/// found while ordering them; functions that only call each other are fine.
+pub fn check_cycles_through_functions(
+    program: &Program,
+    values: &[Vec<Node>],
+    functions: &[Vec<Node>],
+    errors: &mut Vec<Diagnostic>,
+) {
+    let names = program.items.iter().filter_map(|item| match &item.kind {
+        ItemKind::Binding(b) => Some(&b.name),
+        _ => None,
+    });
+    for (root, name) in names.enumerate() {
+        let mut seen = HashSet::new();
+        let mut pending: Vec<(Node, bool)> = values[root].iter().map(|n| (*n, false)).collect();
+        while let Some((node, called)) = pending.pop() {
+            if node == Node::Value(root) && called {
+                errors.push(
+                    Diagnostic::name(format!("cyclic definition of `{}`", name.name), name.span)
+                        .help("its initializer calls a function that reads it"),
+                );
+                break;
+            }
+            // Only the first value of a cycle reports it.
+            if matches!(node, Node::Value(i) if i <= root) || !seen.insert((node, called)) {
+                continue;
+            }
+            match node {
+                Node::Value(i) => pending.extend(values[i].iter().map(|n| (*n, called))),
+                Node::Function(i) => pending.extend(functions[i].iter().map(|n| (*n, true))),
+            }
+        }
+    }
+}
+
+fn check_one(
+    index: usize,
+    binding: &Binding,
+    env: &mut Env,
+    errors: &mut Vec<Diagnostic>,
+) -> Vec<Node> {
+    let mut checker = Checker::new(env, errors);
+    let annotation = env.values[index].ty.clone();
+    let inferred = checker.initializer(binding, annotation.as_ref());
+    checker.finish();
+    let ty = checker.infer.resolve(&inferred);
+    let uses = std::mem::take(&mut checker.uses);
+    env.values[index].ty = Some(annotation.unwrap_or(ty));
+    uses
+}
+
+/// The module-level values named anywhere in an initializer.
+fn dependencies(root: &Expr, env: &Env) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut pending = vec![root];
+    while let Some(expr) = pending.pop() {
+        match &expr.kind {
+            ExprKind::Name(name) => {
+                if let Some(Global::Value(index)) = env.globals.get(&name.name) {
+                    found.push(*index);
+                }
+            }
+            ExprKind::Str(parts) => pending.extend(parts.iter().filter_map(|p| match p {
+                StringPart::Expr(e) => Some(e),
+                StringPart::Text(_) => None,
+            })),
+            ExprKind::List(items) => pending.extend(items),
+            ExprKind::Map(entries) => pending.extend(entries.iter().flat_map(|(k, v)| [k, v])),
+            ExprKind::Struct { fields, .. } => pending.extend(fields.iter().map(|f| &f.1)),
+            ExprKind::Unary { operand, .. } | ExprKind::Try(operand) => pending.push(operand),
+            ExprKind::Binary { left, right, .. } => pending.extend([&**left, &**right]),
+            ExprKind::Range { start, end } => pending.extend([&**start, &**end]),
+            ExprKind::Call { callee, args, .. } => {
+                pending.push(callee);
+                pending.extend(args);
+            }
+            ExprKind::Field { object, .. } => pending.push(object),
+            ExprKind::Index { object, index } => pending.extend([&**object, &**index]),
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Char(_) => {}
+        }
+    }
+    found
+}

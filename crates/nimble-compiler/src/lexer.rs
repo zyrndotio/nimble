@@ -8,7 +8,10 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
 
 /// Lex `source[start..end]`; spans stay relative to the whole file.
 pub(crate) fn lex_range(source: &str, start: usize, end: usize) -> Result<Vec<Token>, Diagnostic> {
-    let mut lx = Lexer { src: &source[..end], pos: start };
+    let mut lx = Lexer {
+        src: &source[..end],
+        pos: start,
+    };
     let mut tokens = Vec::new();
     loop {
         let newline_before = lx.skip_trivia()?;
@@ -18,7 +21,11 @@ pub(crate) fn lex_range(source: &str, start: usize, end: usize) -> Result<Vec<To
             Some(c) => lx.token(c)?,
         };
         let done = kind == TokenKind::Eof;
-        tokens.push(Token { kind, span: Span::new(begin, lx.pos), newline_before });
+        tokens.push(Token {
+            kind,
+            span: Span::new(begin, lx.pos),
+            newline_before,
+        });
         if done {
             return Ok(tokens);
         }
@@ -78,7 +85,12 @@ impl Lexer<'_> {
                             newline |= self.src[self.pos..self.pos + i].contains('\n');
                             self.pos += i + 2;
                         }
-                        None => return Err(Diagnostic::new("unterminated block comment", Span::new(start, start + 2))),
+                        None => {
+                            return Err(Diagnostic::new(
+                                "unterminated block comment",
+                                Span::new(start, start + 2),
+                            ))
+                        }
                     }
                 }
                 _ => return Ok(newline),
@@ -111,21 +123,73 @@ impl Lexer<'_> {
             ']' => RBracket,
             ',' => Comma,
             ':' => Colon,
-            '.' => if self.eat('.') { DotDot } else { Dot },
+            '.' => {
+                if self.eat('.') {
+                    DotDot
+                } else {
+                    Dot
+                }
+            }
             '?' => Question,
             '+' => Plus,
-            '-' => if self.eat('>') { Arrow } else { Minus },
+            '-' => {
+                if self.eat('>') {
+                    Arrow
+                } else {
+                    Minus
+                }
+            }
             '*' => Star,
             '/' => Slash,
             '%' => Percent,
-            '=' => if self.eat('=') { Eq } else { Assign },
-            '!' => if self.eat('=') { Ne } else { Bang },
-            '<' => if self.eat('=') { Le } else { Lt },
-            '>' => if self.eat('=') { Ge } else { Gt },
-            '&' => if self.eat('&') { AndAnd } else { Amp },
+            '=' => {
+                if self.eat('=') {
+                    Eq
+                } else {
+                    Assign
+                }
+            }
+            '!' => {
+                if self.eat('=') {
+                    Ne
+                } else {
+                    Bang
+                }
+            }
+            '<' => {
+                if self.eat('=') {
+                    Le
+                } else {
+                    Lt
+                }
+            }
+            '>' => {
+                if self.eat('=') {
+                    Ge
+                } else {
+                    Gt
+                }
+            }
+            '&' => {
+                if self.eat('&') {
+                    AndAnd
+                } else {
+                    Amp
+                }
+            }
             '|' if self.eat('|') => OrOr,
-            ';' => return Err(self.error(start, "Nimble has no semicolons; end the statement with a new line")),
-            other => return Err(self.error(start, format!("unexpected character `{}`", other.escape_default()))),
+            ';' => {
+                return Err(self.error(
+                    start,
+                    "Nimble has no semicolons; end the statement with a new line",
+                ))
+            }
+            other => {
+                return Err(self.error(
+                    start,
+                    format!("unexpected character `{}`", other.escape_default()),
+                ))
+            }
         })
     }
 
@@ -148,7 +212,8 @@ impl Lexer<'_> {
         let start = self.pos;
         self.digits();
         // `1..10` is a range, so a float needs a digit after the dot.
-        let float = self.peek() == Some('.') && self.peek_second().is_some_and(|c| c.is_ascii_digit());
+        let float =
+            self.peek() == Some('.') && self.peek_second().is_some_and(|c| c.is_ascii_digit());
         if float {
             self.bump();
             self.digits();
@@ -164,7 +229,9 @@ impl Lexer<'_> {
                 _ => Err(self.error(start, "float literal is out of range")),
             }
         } else {
-            text.parse().map(TokenKind::Int).map_err(|_| self.error(start, "integer literal is too large"))
+            text.parse()
+                .map(TokenKind::Int)
+                .map_err(|_| self.error(start, "integer literal is too large"))
         }
     }
 
@@ -187,7 +254,12 @@ impl Lexer<'_> {
         let mut text = String::new();
         loop {
             match self.bump() {
-                None | Some('\n') => return Err(Diagnostic::new("unterminated string", Span::new(start, start + 1))),
+                None | Some('\n') => {
+                    return Err(Diagnostic::new(
+                        "unterminated string",
+                        Span::new(start, start + 1),
+                    ))
+                }
                 Some('"') => break,
                 Some('\\') => text.push(self.escape()?),
                 Some('{') => {
@@ -196,7 +268,12 @@ impl Lexer<'_> {
                     }
                     parts.push(StrPart::Expr(self.interpolation()?));
                 }
-                Some('}') => return Err(self.error(self.pos - 1, "write `\\}` for a literal `}` inside a string")),
+                Some('}') => {
+                    return Err(self.error(
+                        self.pos - 1,
+                        "write `\\}` for a literal `}` inside a string",
+                    ))
+                }
                 Some(c) => text.push(c),
             }
         }
@@ -241,7 +318,10 @@ impl Lexer<'_> {
             _ => return Err(self.error(start, "invalid character literal")),
         };
         if !self.eat('\'') {
-            return Err(self.error(start, "unterminated character literal (lifetime annotations are not supported yet)"));
+            return Err(self.error(
+                start,
+                "unterminated character literal (lifetime annotations are not supported yet)",
+            ));
         }
         Ok(TokenKind::Char(value))
     }

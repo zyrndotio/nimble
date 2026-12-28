@@ -28,8 +28,16 @@ pub struct Item {
 #[derive(Debug)]
 pub enum ItemKind {
     Function(Function),
-    Struct { name: Ident, generics: Vec<Ident>, fields: Vec<Param> },
-    Enum { name: Ident, generics: Vec<Ident>, variants: Vec<Variant> },
+    Struct {
+        name: Ident,
+        generics: Vec<Ident>,
+        fields: Vec<Param>,
+    },
+    Enum {
+        name: Ident,
+        generics: Vec<Ident>,
+        variants: Vec<Variant>,
+    },
     Binding(Binding),
 }
 
@@ -56,10 +64,16 @@ pub struct Variant {
 
 #[derive(Debug)]
 pub enum Type {
-    Named { path: Vec<Ident>, args: Vec<Type> },
+    Named {
+        path: Vec<Ident>,
+        args: Vec<Type>,
+    },
     /// A number used as a type argument, as in `Array<Float, 10>`.
     Length(u64),
-    Ref { mutable: bool, inner: Box<Type> },
+    Ref {
+        mutable: bool,
+        inner: Box<Type>,
+    },
 }
 
 pub type Block = Vec<Stmt>;
@@ -82,11 +96,26 @@ pub struct Binding {
 #[derive(Debug)]
 pub enum Stmt {
     Binding(Binding),
-    Assign { target: Expr, value: Expr },
-    Give(Option<Expr>),
-    When { condition: Expr, then: Block, otherwise: Option<Block> },
-    While { condition: Expr, body: Block },
-    Each { name: Ident, iterable: Expr, body: Block },
+    Assign {
+        target: Expr,
+        value: Expr,
+    },
+    /// The span is that of the `give` keyword.
+    Give(Option<Expr>, Span),
+    When {
+        condition: Expr,
+        then: Block,
+        otherwise: Option<Block>,
+    },
+    While {
+        condition: Expr,
+        body: Block,
+    },
+    Each {
+        name: Ident,
+        iterable: Expr,
+        body: Block,
+    },
     Expr(Expr),
 }
 
@@ -113,9 +142,19 @@ pub enum UnaryOp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
-    Or, And,
-    Eq, Ne, Lt, Le, Gt, Ge,
-    Add, Sub, Mul, Div, Rem,
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
 }
 
 #[derive(Debug)]
@@ -128,12 +167,35 @@ pub enum ExprKind {
     Name(Ident),
     List(Vec<Expr>),
     Map(Vec<(Expr, Expr)>),
-    Struct { path: Vec<Ident>, fields: Vec<(Ident, Expr)> },
-    Unary { op: UnaryOp, operand: Box<Expr> },
-    Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
-    Range { start: Box<Expr>, end: Box<Expr> },
-    Call { callee: Box<Expr>, type_args: Vec<Type>, args: Vec<Expr> },
-    Field { object: Box<Expr>, field: Ident },
-    Index { object: Box<Expr>, index: Box<Expr> },
+    Struct {
+        path: Vec<Ident>,
+        fields: Vec<(Ident, Expr)>,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+    },
+    Call {
+        callee: Box<Expr>,
+        type_args: Vec<Type>,
+        args: Vec<Expr>,
+    },
+    Field {
+        object: Box<Expr>,
+        field: Ident,
+    },
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
+    },
     Try(Box<Expr>),
 }

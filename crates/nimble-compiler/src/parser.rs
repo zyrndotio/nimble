@@ -15,7 +15,15 @@ const MAX_ERRORS: usize = 20;
 type Parse<X> = Result<X, Diagnostic>;
 
 pub fn parse(source: &str, tokens: Vec<Token>) -> Result<Program, Vec<Diagnostic>> {
-    let mut p = Parser { source, tokens, pos: 0, depth: 0, grouped: 0, no_struct: false, errors: Vec::new() };
+    let mut p = Parser {
+        source,
+        tokens,
+        pos: 0,
+        depth: 0,
+        grouped: 0,
+        no_struct: false,
+        errors: Vec::new(),
+    };
     let program = p.program();
     if p.errors.is_empty() {
         Ok(program)
@@ -79,7 +87,10 @@ impl Parser<'_> {
             T::Eof => format!("expected {expected}, found end of file"),
             _ => {
                 let s = self.span();
-                format!("expected {expected}, found `{}`", &self.source[s.start..s.end])
+                format!(
+                    "expected {expected}, found `{}`",
+                    &self.source[s.start..s.end]
+                )
             }
         };
         Diagnostic::new(message, self.span())
@@ -93,7 +104,10 @@ impl Parser<'_> {
     }
     fn ident(&mut self) -> Parse<Ident> {
         match self.peek().clone() {
-            T::Ident(name) => Ok(Ident { name, span: self.advance().span }),
+            T::Ident(name) => Ok(Ident {
+                name,
+                span: self.advance().span,
+            }),
             _ => Err(self.error("a name")),
         }
     }
@@ -124,7 +138,12 @@ impl Parser<'_> {
     }
 
     /// Comma-separated list up to `close`; a trailing comma is allowed.
-    fn list<X>(&mut self, close: T, what: &str, mut item: impl FnMut(&mut Self) -> Parse<X>) -> Parse<Vec<X>> {
+    fn list<X>(
+        &mut self,
+        close: T,
+        what: &str,
+        mut item: impl FnMut(&mut Self) -> Parse<X>,
+    ) -> Parse<Vec<X>> {
         let saved = (self.grouped, self.no_struct);
         self.grouped += 1;
         self.no_struct = false;
@@ -166,8 +185,22 @@ impl Parser<'_> {
             }
             self.advance();
             let boundary = braces == 0 && self.pos > failed_at && self.newline();
-            let item_start = matches!(self.peek(), T::Fn | T::Type | T::Enum | T::Const | T::Let | T::Var | T::Public | T::Private | T::Use | T::Reserved(_));
-            if (boundary && (!top_level || item_start)) || (!top_level && braces == 0 && self.at(&T::RBrace)) {
+            let item_start = matches!(
+                self.peek(),
+                T::Fn
+                    | T::Type
+                    | T::Enum
+                    | T::Const
+                    | T::Let
+                    | T::Var
+                    | T::Public
+                    | T::Private
+                    | T::Use
+                    | T::Reserved(_)
+            );
+            if (boundary && (!top_level || item_start))
+                || (!top_level && braces == 0 && self.at(&T::RBrace))
+            {
                 return;
             }
         }
@@ -176,7 +209,11 @@ impl Parser<'_> {
     // ----- declarations -----
 
     fn program(&mut self) -> Program {
-        let mut program = Program { module: Vec::new(), uses: Vec::new(), items: Vec::new() };
+        let mut program = Program {
+            module: Vec::new(),
+            uses: Vec::new(),
+            items: Vec::new(),
+        };
         let header = self
             .expect(T::Module, "`module` declaration at the start of the file")
             .and_then(|()| self.path())
@@ -191,7 +228,10 @@ impl Parser<'_> {
                 if program.items.is_empty() {
                     self.use_decl().map(|u| program.uses.push(u))
                 } else {
-                    Err(Diagnostic::new("`use` must come before other declarations", self.span()))
+                    Err(Diagnostic::new(
+                        "`use` must come before other declarations",
+                        self.span(),
+                    ))
                 }
             } else {
                 self.item().map(|i| program.items.push(i))
@@ -206,7 +246,11 @@ impl Parser<'_> {
     fn use_decl(&mut self) -> Parse<Use> {
         self.advance();
         let path = self.path()?;
-        let alias = if self.eat(&T::As) { Some(self.ident()?) } else { None };
+        let alias = if self.eat(&T::As) {
+            Some(self.ident()?)
+        } else {
+            None
+        };
         Ok(Use { path, alias })
     }
 
@@ -220,7 +264,11 @@ impl Parser<'_> {
             T::Type => self.structure()?,
             T::Enum => self.enumeration()?,
             T::Let | T::Var | T::Const => ItemKind::Binding(self.binding()?),
-            _ => return Err(self.error("a declaration (`fn`, `type`, `enum`, `const`, `let` or `var`)")),
+            _ => {
+                return Err(
+                    self.error("a declaration (`fn`, `type`, `enum`, `const`, `let` or `var`)")
+                )
+            }
         };
         Ok(Item { public, kind })
     }
@@ -235,7 +283,10 @@ impl Parser<'_> {
     fn param(&mut self) -> Parse<Param> {
         let name = self.ident()?;
         self.expect(T::Colon, "`:` and a type")?;
-        Ok(Param { name, ty: self.ty()? })
+        Ok(Param {
+            name,
+            ty: self.ty()?,
+        })
     }
 
     fn function(&mut self) -> Parse<Function> {
@@ -244,9 +295,19 @@ impl Parser<'_> {
         let generics = self.generics()?;
         self.expect(T::LParen, "`(`")?;
         let params = self.list(T::RParen, "`,` or `)`", Self::param)?;
-        let return_type = if self.eat(&T::Arrow) { Some(self.ty()?) } else { None };
+        let return_type = if self.eat(&T::Arrow) {
+            Some(self.ty()?)
+        } else {
+            None
+        };
         let body = self.block()?;
-        Ok(Function { name, generics, params, return_type, body })
+        Ok(Function {
+            name,
+            generics,
+            params,
+            return_type,
+            body,
+        })
     }
 
     /// `{ member (newline | ,) ... }` used by `type` and `enum`.
@@ -267,7 +328,11 @@ impl Parser<'_> {
         let name = self.ident()?;
         let generics = self.generics()?;
         let fields = self.members(Self::param)?;
-        Ok(ItemKind::Struct { name, generics, fields })
+        Ok(ItemKind::Struct {
+            name,
+            generics,
+            fields,
+        })
     }
 
     fn enumeration(&mut self) -> Parse<ItemKind> {
@@ -276,17 +341,28 @@ impl Parser<'_> {
         let generics = self.generics()?;
         let variants = self.members(|p| {
             let name = p.ident()?;
-            let payload = if p.eat(&T::LParen) { p.list(T::RParen, "`,` or `)`", Self::ty)? } else { Vec::new() };
+            let payload = if p.eat(&T::LParen) {
+                p.list(T::RParen, "`,` or `)`", Self::ty)?
+            } else {
+                Vec::new()
+            };
             Ok(Variant { name, payload })
         })?;
-        Ok(ItemKind::Enum { name, generics, variants })
+        Ok(ItemKind::Enum {
+            name,
+            generics,
+            variants,
+        })
     }
 
     fn ty(&mut self) -> Parse<Type> {
         self.nested(|p| {
             if p.eat(&T::Amp) {
                 let mutable = p.eat(&T::Mut);
-                return Ok(Type::Ref { mutable, inner: Box::new(p.ty()?) });
+                return Ok(Type::Ref {
+                    mutable,
+                    inner: Box::new(p.ty()?),
+                });
             }
             if let T::Int(n) = *p.peek() {
                 p.advance();
@@ -296,7 +372,11 @@ impl Parser<'_> {
                 return Err(p.error("a type"));
             }
             let path = p.path()?;
-            let args = if p.eat(&T::Lt) { p.list(T::Gt, "`,` or `>`", Self::ty)? } else { Vec::new() };
+            let args = if p.eat(&T::Lt) {
+                p.list(T::Gt, "`,` or `>`", Self::ty)?
+            } else {
+                Vec::new()
+            };
             Ok(Type::Named { path, args })
         })
     }
@@ -329,10 +409,19 @@ impl Parser<'_> {
             _ => BindingKind::Const,
         };
         let name = self.ident()?;
-        let ty = if self.eat(&T::Colon) { Some(self.ty()?) } else { None };
+        let ty = if self.eat(&T::Colon) {
+            Some(self.ty()?)
+        } else {
+            None
+        };
         self.expect(T::Assign, "`=` and an initial value")?;
         let value = self.expr()?;
-        Ok(Binding { kind, name, ty, value })
+        Ok(Binding {
+            kind,
+            name,
+            ty,
+            value,
+        })
     }
 
     /// The expression in a `when`, `while` or `each` header.
@@ -356,7 +445,11 @@ impl Parser<'_> {
         } else {
             None
         };
-        Ok(Stmt::When { condition, then, otherwise })
+        Ok(Stmt::When {
+            condition,
+            then,
+            otherwise,
+        })
     }
 
     fn statement(&mut self) -> Parse<Stmt> {
@@ -366,28 +459,41 @@ impl Parser<'_> {
             T::While => {
                 self.advance();
                 let condition = self.header()?;
-                Stmt::While { condition, body: self.block()? }
+                Stmt::While {
+                    condition,
+                    body: self.block()?,
+                }
             }
             T::Each => {
                 self.advance();
                 let name = self.ident()?;
                 self.expect(T::In, "`in`")?;
                 let iterable = self.header()?;
-                Stmt::Each { name, iterable, body: self.block()? }
+                Stmt::Each {
+                    name,
+                    iterable,
+                    body: self.block()?,
+                }
             }
             T::Give => {
-                self.advance();
+                let keyword = self.advance().span;
                 if self.newline() || matches!(self.peek(), T::RBrace | T::Eof) {
-                    Stmt::Give(None)
+                    Stmt::Give(None, keyword)
                 } else {
-                    Stmt::Give(Some(self.expr()?))
+                    Stmt::Give(Some(self.expr()?), keyword)
                 }
             }
             T::Ident(word) if word == "else" => {
-                return Err(Diagnostic::new("Nimble uses `otherwise`, not `else`", self.span()))
+                return Err(Diagnostic::new(
+                    "Nimble uses `otherwise`, not `else`",
+                    self.span(),
+                ))
             }
             T::Ident(word) if word == "return" => {
-                return Err(Diagnostic::new("Nimble uses `give`, not `return`", self.span()))
+                return Err(Diagnostic::new(
+                    "Nimble uses `give`, not `return`",
+                    self.span(),
+                ))
             }
             _ => {
                 let target = self.expr()?;
@@ -396,13 +502,25 @@ impl Parser<'_> {
                 } else {
                     let assignable = matches!(
                         target.kind,
-                        ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
+                        ExprKind::Name(_)
+                            | ExprKind::Field { .. }
+                            | ExprKind::Index { .. }
+                            | ExprKind::Unary {
+                                op: UnaryOp::Deref,
+                                ..
+                            }
                     );
                     if !assignable {
-                        return Err(Diagnostic::new("this expression cannot be assigned to", target.span));
+                        return Err(Diagnostic::new(
+                            "this expression cannot be assigned to",
+                            target.span,
+                        ));
                     }
                     self.advance();
-                    Stmt::Assign { target, value: self.expr()? }
+                    Stmt::Assign {
+                        target,
+                        value: self.expr()?,
+                    }
                 }
             }
         })
@@ -419,7 +537,13 @@ impl Parser<'_> {
             p.advance();
             let end = p.binary(0)?;
             let span = start.span.to(end.span);
-            Ok(Expr { kind: ExprKind::Range { start: Box::new(start), end: Box::new(end) }, span })
+            Ok(Expr {
+                kind: ExprKind::Range {
+                    start: Box::new(start),
+                    end: Box::new(end),
+                },
+                span,
+            })
         })
     }
 
@@ -452,16 +576,29 @@ impl Parser<'_> {
                 break;
             }
             if level == 3 && std::mem::replace(&mut compared, true) {
-                return Err(Diagnostic::new("comparisons cannot be chained; combine them with `&&`", self.span()));
+                return Err(Diagnostic::new(
+                    "comparisons cannot be chained; combine them with `&&`",
+                    self.span(),
+                ));
             }
             count += 1;
             if count > MAX_CHAIN {
-                return Err(Diagnostic::new("expression is too long; split it up", self.span()));
+                return Err(Diagnostic::new(
+                    "expression is too long; split it up",
+                    self.span(),
+                ));
             }
             self.advance();
             let right = self.binary(level + 1)?;
             let span = left.span.to(right.span);
-            left = Expr { kind: ExprKind::Binary { op, left: Box::new(left), right: Box::new(right) }, span };
+            left = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                span,
+            };
         }
         Ok(left)
     }
@@ -477,10 +614,20 @@ impl Parser<'_> {
             _ => return self.postfix(),
         };
         self.advance();
-        let op = if op == UnaryOp::Borrow && self.eat(&T::Mut) { UnaryOp::BorrowMut } else { op };
+        let op = if op == UnaryOp::Borrow && self.eat(&T::Mut) {
+            UnaryOp::BorrowMut
+        } else {
+            op
+        };
         let operand = self.nested(Self::unary)?;
         let span = start.to(operand.span);
-        Ok(Expr { kind: ExprKind::Unary { op, operand: Box::new(operand) }, span })
+        Ok(Expr {
+            kind: ExprKind::Unary {
+                op,
+                operand: Box::new(operand),
+            },
+            span,
+        })
     }
 
     /// `<Type, ...>` directly before `(`. Backtracks if it was a comparison.
@@ -503,28 +650,48 @@ impl Parser<'_> {
         loop {
             count += 1;
             if count > MAX_CHAIN {
-                return Err(Diagnostic::new("expression is too long; split it up", self.span()));
+                return Err(Diagnostic::new(
+                    "expression is too long; split it up",
+                    self.span(),
+                ));
             }
             let named = matches!(expr.kind, ExprKind::Name(_) | ExprKind::Field { .. });
-            let type_args = if named && self.at(&T::Lt) && self.continues() { self.type_args() } else { Vec::new() };
+            let type_args = if named && self.at(&T::Lt) && self.continues() {
+                self.type_args()
+            } else {
+                Vec::new()
+            };
             let kind = match self.peek() {
                 T::Dot => {
                     self.advance();
                     let field = self.ident()?;
-                    ExprKind::Field { object: Box::new(expr_take(&mut expr)), field }
+                    ExprKind::Field {
+                        object: Box::new(expr_take(&mut expr)),
+                        field,
+                    }
                 }
                 T::LParen if self.continues() => {
                     self.advance();
                     let args = self.list(T::RParen, "`,` or `)`", Self::expr)?;
-                    ExprKind::Call { callee: Box::new(expr_take(&mut expr)), type_args, args }
+                    ExprKind::Call {
+                        callee: Box::new(expr_take(&mut expr)),
+                        type_args,
+                        args,
+                    }
                 }
                 T::LBracket if self.continues() => {
                     self.advance();
                     let mut index = self.list(T::RBracket, "`]`", Self::expr)?;
                     if index.len() != 1 {
-                        return Err(Diagnostic::new("an index needs exactly one value", self.previous_span()));
+                        return Err(Diagnostic::new(
+                            "an index needs exactly one value",
+                            self.previous_span(),
+                        ));
                     }
-                    ExprKind::Index { object: Box::new(expr_take(&mut expr)), index: Box::new(index.remove(0)) }
+                    ExprKind::Index {
+                        object: Box::new(expr_take(&mut expr)),
+                        index: Box::new(index.remove(0)),
+                    }
                 }
                 T::Question if self.continues() => {
                     self.advance();
@@ -563,14 +730,20 @@ impl Parser<'_> {
                 self.advance();
                 let mut inner = self.list(T::RParen, "`)`", Self::expr)?;
                 if inner.len() != 1 {
-                    return Err(Diagnostic::new("expected one expression in parentheses", span.to(self.previous_span())));
+                    return Err(Diagnostic::new(
+                        "expected one expression in parentheses",
+                        span.to(self.previous_span()),
+                    ));
                 }
                 return Ok(inner.remove(0));
             }
             T::LBracket => {
                 self.advance();
                 let items = self.list(T::RBracket, "`,` or `]`", Self::expr)?;
-                return Ok(Expr { kind: ExprKind::List(items), span: span.to(self.previous_span()) });
+                return Ok(Expr {
+                    kind: ExprKind::List(items),
+                    span: span.to(self.previous_span()),
+                });
             }
             T::LBrace if !self.no_struct => {
                 self.advance();
@@ -579,7 +752,10 @@ impl Parser<'_> {
                     p.expect(T::Colon, "`:`")?;
                     Ok((key, p.expr()?))
                 })?;
-                return Ok(Expr { kind: ExprKind::Map(entries), span: span.to(self.previous_span()) });
+                return Ok(Expr {
+                    kind: ExprKind::Map(entries),
+                    span: span.to(self.previous_span()),
+                });
             }
             _ => return Err(self.error("an expression")),
         };
@@ -618,7 +794,13 @@ impl Parser<'_> {
 /// Moves an expression out, leaving a placeholder that the caller overwrites.
 fn expr_take(expr: &mut Expr) -> Expr {
     let span = expr.span;
-    std::mem::replace(expr, Expr { kind: ExprKind::Bool(false), span })
+    std::mem::replace(
+        expr,
+        Expr {
+            kind: ExprKind::Bool(false),
+            span,
+        },
+    )
 }
 
 /// `a.b.C` as a path, if the expression is only names and dots.

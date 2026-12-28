@@ -1,7 +1,7 @@
 //! Checks that need no type information: duplicate names in declarations.
 use crate::ast::*;
 use crate::diagnostic::Diagnostic;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 pub fn validate(program: &Program) -> Vec<Diagnostic> {
     let mut errors = Vec::new();
@@ -18,11 +18,15 @@ pub fn validate(program: &Program) -> Vec<Diagnostic> {
                 unique("type parameter", f.generics.iter(), &mut errors);
                 unique("parameter", f.params.iter().map(|p| &p.name), &mut errors);
             }
-            ItemKind::Struct { generics, fields, .. } => {
+            ItemKind::Struct {
+                generics, fields, ..
+            } => {
                 unique("type parameter", generics.iter(), &mut errors);
                 unique("field", fields.iter().map(|p| &p.name), &mut errors);
             }
-            ItemKind::Enum { generics, variants, .. } => {
+            ItemKind::Enum {
+                generics, variants, ..
+            } => {
                 unique("type parameter", generics.iter(), &mut errors);
                 unique("variant", variants.iter().map(|v| &v.name), &mut errors);
             }
@@ -32,11 +36,19 @@ pub fn validate(program: &Program) -> Vec<Diagnostic> {
     errors
 }
 
-fn unique<'a>(what: &str, names: impl Iterator<Item = &'a Ident>, errors: &mut Vec<Diagnostic>) {
-    let mut seen = HashSet::new();
+/// Reports repeated names within one declaration list.
+pub(crate) fn unique<'a>(
+    what: &str,
+    names: impl Iterator<Item = &'a Ident>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let mut seen = HashMap::new();
     for ident in names {
-        if !seen.insert(ident.name.as_str()) {
-            errors.push(Diagnostic::new(format!("duplicate {what} `{}`", ident.name), ident.span));
+        if let Some(first) = seen.insert(ident.name.as_str(), ident.span) {
+            errors.push(
+                Diagnostic::name(format!("duplicate {what} `{}`", ident.name), ident.span)
+                    .note("first declared here", first),
+            );
         }
     }
 }
