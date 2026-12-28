@@ -7,7 +7,11 @@ fn nimble(args: &[&str]) -> (i32, String, String) {
         .output()
         .unwrap();
     let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
-    (out.status.code().unwrap(), text(out.stdout), text(out.stderr))
+    (
+        out.status.code().unwrap(),
+        text(out.stdout),
+        text(out.stderr),
+    )
 }
 
 #[test]
@@ -29,4 +33,24 @@ fn usage_and_io_errors_exit_with_2() {
     assert_eq!(nimble(&[]).0, 2);
     assert_eq!(nimble(&["check", "missing.nimble"]).0, 2);
     assert_eq!(nimble(&["check", "file.txt"]).0, 2);
+}
+
+#[test]
+fn check_reports_every_semantic_error() {
+    let (code, stdout, stderr) = nimble(&["check", "type_errors.nimble"]);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    for part in [
+        "error[type]",
+        "error[name]",
+        "type_errors.nimble:8:22",
+        "4 error(s)",
+    ] {
+        assert!(stderr.contains(part), "{stderr}");
+    }
+}
+
+#[test]
+fn ast_does_not_require_a_well_typed_program() {
+    assert_eq!(nimble(&["ast", "type_errors.nimble"]).0, 0);
 }

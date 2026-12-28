@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "Usage:
-  nimble check <file.nimble>...   check syntax and declarations
+  nimble check <file.nimble>...   check syntax, names and types
   nimble tokens <file.nimble>     print the token stream
   nimble ast <file.nimble>        print the syntax tree
   nimble --version";
@@ -45,16 +45,18 @@ fn run(command: &str, path: &str) -> u8 {
         }
     };
     let result = match command {
-        "tokens" => nimble_compiler::lexer::lex(&source).map_err(|e| vec![e]).map(|tokens| {
-            for t in tokens {
-                println!("{:>5}..{:<5} {:?}", t.span.start, t.span.end, t.kind);
-            }
-        }),
+        "tokens" => nimble_compiler::lexer::lex(&source)
+            .map_err(|e| vec![e])
+            .map(|tokens| {
+                for t in tokens {
+                    println!("{:>5}..{:<5} {:?}", t.span.start, t.span.end, t.kind);
+                }
+            }),
         "ast" => nimble_compiler::check(&source).map(|program| println!("{program:#?}")),
-        _ => nimble_compiler::check(&source).map(|program| {
+        _ => nimble_compiler::analyze(&source).map(|program| {
             let n = program.items.len();
             let s = if n == 1 { "" } else { "s" };
-            println!("ok: {path} ({n} declaration{s}; syntax checked, types and names not yet checked)")
+            println!("ok: {path} ({n} declaration{s})")
         }),
     };
     match result {

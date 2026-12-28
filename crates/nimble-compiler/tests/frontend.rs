@@ -1,7 +1,12 @@
 use nimble_compiler::{ast::*, check, lexer::lex, token::TokenKind};
 
 fn errors(src: &str) -> Vec<String> {
-    check(src).err().unwrap_or_default().into_iter().map(|d| d.message).collect()
+    check(src)
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.message)
+        .collect()
 }
 fn body(src: &str) -> Block {
     let mut program = check(&format!("module t\nfn f() {{\n{src}\n}}\n")).expect("should parse");
@@ -12,33 +17,71 @@ fn body(src: &str) -> Block {
 }
 fn assert_error(src: &str, needle: &str) {
     let found = errors(src);
-    assert!(found.iter().any(|m| m.contains(needle)), "{src:?} gave {found:?}");
+    assert!(
+        found.iter().any(|m| m.contains(needle)),
+        "{src:?} gave {found:?}"
+    );
 }
 
 #[test]
 fn lexes_the_spec_example() {
-    let kinds: Vec<_> = lex("let answer = 42").unwrap().into_iter().map(|t| t.kind).collect();
+    let kinds: Vec<_> = lex("let answer = 42")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.kind)
+        .collect();
     assert_eq!(
         kinds,
-        [TokenKind::Let, TokenKind::Ident("answer".into()), TokenKind::Assign, TokenKind::Int(42), TokenKind::Eof]
+        [
+            TokenKind::Let,
+            TokenKind::Ident("answer".into()),
+            TokenKind::Assign,
+            TokenKind::Int(42),
+            TokenKind::Eof
+        ]
     );
 }
 
 #[test]
 fn ranges_are_not_floats() {
-    let kinds: Vec<_> = lex("1..10 1.5").unwrap().into_iter().map(|t| t.kind).collect();
+    let kinds: Vec<_> = lex("1..10 1.5")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.kind)
+        .collect();
     assert_eq!(
         kinds,
-        [TokenKind::Int(1), TokenKind::DotDot, TokenKind::Int(10), TokenKind::Float(1.5), TokenKind::Eof]
+        [
+            TokenKind::Int(1),
+            TokenKind::DotDot,
+            TokenKind::Int(10),
+            TokenKind::Float(1.5),
+            TokenKind::Eof
+        ]
     );
 }
 
 #[test]
 fn multiplication_binds_tighter_than_addition() {
     let block = body("let x = 1 + 2 * 3");
-    let Stmt::Binding(b) = &block[0] else { panic!() };
-    let ExprKind::Binary { op: BinaryOp::Add, right, .. } = &b.value.kind else { panic!("{b:?}") };
-    assert!(matches!(right.kind, ExprKind::Binary { op: BinaryOp::Mul, .. }));
+    let Stmt::Binding(b) = &block[0] else {
+        panic!()
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::Add,
+        right,
+        ..
+    } = &b.value.kind
+    else {
+        panic!("{b:?}")
+    };
+    assert!(matches!(
+        right.kind,
+        ExprKind::Binary {
+            op: BinaryOp::Mul,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -60,16 +103,29 @@ fn brace_after_a_condition_opens_the_body() {
 fn generic_calls_and_comparisons_are_distinguished() {
     let block = body("json.parse<Settings>(file)?\nlet c = a < b");
     let Stmt::Expr(e) = &block[0] else { panic!() };
-    let ExprKind::Try(inner) = &e.kind else { panic!() };
+    let ExprKind::Try(inner) = &e.kind else {
+        panic!()
+    };
     assert!(matches!(&inner.kind, ExprKind::Call { type_args, .. } if type_args.len() == 1));
-    let Stmt::Binding(b) = &block[1] else { panic!() };
-    assert!(matches!(b.value.kind, ExprKind::Binary { op: BinaryOp::Lt, .. }));
+    let Stmt::Binding(b) = &block[1] else {
+        panic!()
+    };
+    assert!(matches!(
+        b.value.kind,
+        ExprKind::Binary {
+            op: BinaryOp::Lt,
+            ..
+        }
+    ));
 }
 
 #[test]
 fn interpolation_is_parsed() {
     assert!(errors("module t\nfn f() { g(\"{a + 1} \\{ok\\}\") }").is_empty());
-    assert_error("module t\nfn f() { g(\"{a +}\") }", "expected an expression");
+    assert_error(
+        "module t\nfn f() { g(\"{a +}\") }",
+        "expected an expression",
+    );
     assert_error("module t\nfn f() { g(\"{a\") }", "unterminated");
 }
 
@@ -94,10 +150,20 @@ fn reports_several_independent_errors() {
 
 #[test]
 fn hostile_input_does_not_crash() {
-    let deep = format!("module t\nfn f() {{ let a = {}1{} }}", "(".repeat(100_000), ")".repeat(100_000));
+    let deep = format!(
+        "module t\nfn f() {{ let a = {}1{} }}",
+        "(".repeat(100_000),
+        ")".repeat(100_000)
+    );
     assert_error(&deep, "too deeply");
-    assert_error(&format!("module t\nfn f() {{ let a = 1{} }}", "+1".repeat(100_000)), "too long");
-    assert_error(&format!("module t\nfn f() {{ let a = {}1 }}", "-".repeat(100_000)), "too deeply");
+    assert_error(
+        &format!("module t\nfn f() {{ let a = 1{} }}", "+1".repeat(100_000)),
+        "too long",
+    );
+    assert_error(
+        &format!("module t\nfn f() {{ let a = {}1 }}", "-".repeat(100_000)),
+        "too deeply",
+    );
     // Every prefix of a real program must produce a result, never a panic.
     let tour = include_str!("../../../examples/tour.nimble");
     for (i, _) in tour.char_indices() {
