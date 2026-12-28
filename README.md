@@ -18,8 +18,10 @@ cargo install --path crates/nimble-cli   # then: nimble check hello.nimble
 `nimble check` parses, resolves names and type checks. `nimble ir` prints
 validated typed IR. `nimble bytecode` prints verified bytecode, and `nimble run`
 executes it in the Nimble VM. The ownership pass enforces the current Copy/move
-rules, lexical shared/exclusive loans, and control-flow move state. Its
-limitations are documented in [Phase 5 ownership](docs/phase5-ownership.md).
+rules, tracks partial moves of named struct fields, and checks lexical
+shared/exclusive loans with control-flow-aware last-use expiration and lexical
+escape checks. Its limitations are documented in
+[Phase 5 ownership](docs/phase5-ownership.md).
 Relationship behavior and asynchronous execution are not implemented. See
 [Phase 4 architecture](docs/phase4-bytecode.md) for VM scope and limitations.
 Type and conversion rules:

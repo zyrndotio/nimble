@@ -22,11 +22,15 @@ struct Slot {
     name: String,
     ty: Ty,
     life: Life,
+    moved_fields: HashMap<Vec<String>, Life>,
     reference_origin: Option<Span>,
+    reference_ambiguous: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Loan {
+    /// Stable static identity: the source span of the borrow-producing site.
+    id: Span,
     origin: Span,
     mutable: bool,
     at: Span,
@@ -38,6 +42,12 @@ struct Loan {
 struct State {
     slots: HashMap<Span, Slot>,
     loans: Vec<Loan>,
+}
+
+#[derive(Default)]
+struct ReferenceLiveness {
+    before: HashMap<Span, HashSet<Span>>,
+    after: HashMap<Span, HashSet<Span>>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +109,7 @@ pub fn analyze(program: &ast::Program, info: &AnalysisInfo) -> Vec<Diagnostic> {
         else {
             continue;
         };
+        let reference_liveness = reference_liveness(&function.body, info);
         for parameter in &signature.params {
             if !matches!(parameter.ty, Ty::Ref { .. })
                 && contains_nested_reference(&parameter.ty, &info.types)
@@ -136,6 +147,7 @@ pub fn analyze(program: &ast::Program, info: &AnalysisInfo) -> Vec<Diagnostic> {
                 .collect(),
             borrow_context: 0,
             return_origins: &summaries,
+            reference_liveness,
         };
         let mut state = State::default();
         for parameter in &signature.params {
@@ -145,11 +157,13 @@ pub fn analyze(program: &ast::Program, info: &AnalysisInfo) -> Vec<Diagnostic> {
                     name: parameter.name.clone(),
                     ty: parameter.ty.clone(),
                     life: Life::Live,
+                    moved_fields: HashMap::new(),
                     reference_origin: if matches!(parameter.ty, Ty::Ref { .. }) {
                         Some(parameter.span)
                     } else {
                         None
                     },
+                    reference_ambiguous: false,
                 },
             );
             checker.scopes[0].push(parameter.span);
@@ -171,6 +185,7 @@ struct FunctionChecker<'a> {
     parameter_spans: Vec<Span>,
     borrow_context: usize,
     return_origins: &'a HashMap<String, Option<usize>>,
+    reference_liveness: ReferenceLiveness,
 }
 
 impl FunctionChecker<'_> {
@@ -215,6 +230,7 @@ impl FunctionChecker<'_> {
         for statement in statements {
             if !terminates {
                 terminates = self.statement(statement, state);
+                self.expire_dead_loans(statement, state);
             }
         }
         if nested {
@@ -235,6 +251,7 @@ impl FunctionChecker<'_> {
                 if matches!(evaluated.ty, Ty::Ref { .. }) && evaluated.pending_loan.is_none() {
                     if let Some(origin) = evaluated.reference_origin {
                         state.loans.push(Loan {
+                            id: binding.value.span,
                             origin,
                             mutable: matches!(evaluated.ty, Ty::Ref { mutable: true, .. }),
                             at: binding.value.span,
@@ -261,7 +278,9 @@ impl FunctionChecker<'_> {
                         name: binding.name.name.clone(),
                         ty: evaluated.ty,
                         life: Life::Live,
+                        moved_fields: HashMap::new(),
                         reference_origin: origin,
+                        reference_ambiguous: false,
                     },
                 );
                 self.scopes.last_mut().unwrap().push(binding.name.span);
@@ -281,17 +300,20 @@ impl FunctionChecker<'_> {
                             );
                             if let Some(slot) = state.slots.get_mut(&id) {
                                 slot.life = Life::Live;
+                                slot.moved_fields.clear();
                                 if matches!(slot.ty, Ty::Ref { .. }) {
                                     state.loans.retain(|loan| loan.holder != Some(id));
                                     if let Some(pending) = &evaluated.pending_loan {
                                         state.loans.retain(|loan| loan != pending);
                                     }
                                     slot.reference_origin = evaluated.reference_origin;
+                                    slot.reference_ambiguous = false;
                                     if let Some(mut loan) = evaluated.pending_loan.clone() {
                                         loan.holder = Some(id);
                                         state.loans.push(loan);
                                     } else if let Some(origin) = evaluated.reference_origin {
                                         state.loans.push(Loan {
+                                            id: value.span,
                                             origin,
                                             mutable: matches!(
                                                 slot.ty,
@@ -354,6 +376,9 @@ impl FunctionChecker<'_> {
                                 through,
                                 state,
                             );
+                            if let Some(path) = place_field_path(target) {
+                                self.reinitialize_field(origin, &path, target.span, state);
+                            }
                         }
                         if let Some(loan) = reference_value.and_then(|value| value.pending_loan) {
                             state.loans.retain(|current| current != &loan);
@@ -390,9 +415,11 @@ impl FunctionChecker<'_> {
                 self.expr(condition, state);
                 let incoming = state.clone();
                 let mut yes = incoming.clone();
+                self.expire_dead_loans_before_block(statement, then, &mut yes);
                 let yes_returns = self.block(then, &mut yes, true);
                 let mut no = incoming.clone();
                 let no_returns = if let Some(otherwise) = otherwise {
+                    self.expire_dead_loans_before_block(statement, otherwise, &mut no);
                     self.block(otherwise, &mut no, true)
                 } else {
                     false
@@ -420,15 +447,30 @@ impl FunctionChecker<'_> {
                 }
                 let entry = state.clone();
                 let mut head = entry.clone();
-                for _ in 0..=state.slots.len() {
+                let mut seen = vec![head.clone()];
+                loop {
                     self.expr(condition, &mut head);
                     let mut back = head.clone();
+                    self.expire_dead_loans_before_block(statement, body, &mut back);
                     self.block(body, &mut back, true);
                     let next = join(entry.clone(), head.clone(), back);
                     if states_equivalent(&next, &head) {
                         head = next;
                         break;
                     }
+                    if seen
+                        .iter()
+                        .any(|previous| states_equivalent(previous, &next))
+                    {
+                        self.report(
+                            "ownership and loan analysis did not converge for this loop",
+                            condition.span,
+                            None,
+                            Some("simplify the loop's reference assignments or borrowing pattern"),
+                        );
+                        break;
+                    }
+                    seen.push(next.clone());
                     head = next;
                 }
                 *state = head;
@@ -453,9 +495,12 @@ impl FunctionChecker<'_> {
                         name: name.name.clone(),
                         ty: element_ty,
                         life: Life::Live,
+                        moved_fields: HashMap::new(),
                         reference_origin: None,
+                        reference_ambiguous: false,
                     },
                 );
+                self.expire_dead_loans_before_block(statement, body, state);
                 self.block(body, state, true);
                 self.end_scope(state, self.scopes.len() - 1, name.span);
                 self.scopes.pop();
@@ -474,8 +519,20 @@ impl FunctionChecker<'_> {
             ExprKind::Name(name) => {
                 let ty = self.ty(expr);
                 if let Some(id) = self.local_id(name) {
+                    let reference_ambiguous = state
+                        .slots
+                        .get(&id)
+                        .is_some_and(|slot| slot.reference_ambiguous);
                     let ref_origin = state.slots.get(&id).and_then(|slot| slot.reference_origin);
-                    if !is_copy(&ty) {
+                    if reference_ambiguous {
+                        self.report(
+                            format!("cannot prove which value `{}` refers to after this control-flow join", name.name),
+                            expr.span,
+                            Some(("reference was assigned different referents on incoming paths".into(), id)),
+                            Some("assign the same referent on every path before using the reference"),
+                        );
+                    }
+                    if !is_copy(&ty) && self.borrow_context == 0 {
                         if let Some(origin) = ref_origin {
                             self.check_direct_access(
                                 origin,
@@ -497,6 +554,7 @@ impl FunctionChecker<'_> {
                         None,
                         state,
                     );
+                    self.check_partial_access(id, &[], true, expr.span, state);
                     if !is_copy(&ty) && self.borrow_context == 0 {
                         if let Some(slot) = state.slots.get_mut(&id) {
                             slot.life = Life::Moved(expr.span);
@@ -504,7 +562,7 @@ impl FunctionChecker<'_> {
                         state.loans.retain(|loan| loan.holder != Some(id));
                     }
                     let mut out = Eval::new(ty);
-                    out.reference_origin = ref_origin;
+                    out.reference_origin = (!reference_ambiguous).then_some(ref_origin).flatten();
                     out
                 } else {
                     if let Some(ResolvedIdentifier::Global(index)) =
@@ -563,6 +621,7 @@ impl FunctionChecker<'_> {
                     state,
                 );
                 let loan = Loan {
+                    id: expr.span,
                     origin,
                     mutable,
                     at: expr.span,
@@ -727,6 +786,7 @@ impl FunctionChecker<'_> {
                                         state,
                                     );
                                     let loan = Loan {
+                                        id: arg.span,
                                         origin,
                                         mutable,
                                         at: arg.span,
@@ -828,6 +888,15 @@ impl FunctionChecker<'_> {
                         through,
                         state,
                     );
+                    if let Some(path) = place_field_path(expr) {
+                        self.check_partial_access(
+                            root,
+                            &path,
+                            matches!(field_ty, Ty::Named(_, _)),
+                            expr.span,
+                            state,
+                        );
+                    }
                     if !is_copy(&field_ty) && self.borrow_context == 0 && through_reference {
                         self.report(
                             "cannot move a non-Copy field out through a reference",
@@ -836,7 +905,11 @@ impl FunctionChecker<'_> {
                             Some("use the field through the reference without storing it"),
                         );
                     } else if !is_copy(&field_ty) && self.borrow_context == 0 {
-                        self.consume(root, expr.span, state);
+                        if let Some(path) = place_field_path(expr) {
+                            self.consume_field(root, path, expr.span, state);
+                        } else {
+                            self.consume(root, expr.span, state);
+                        }
                     }
                 } else {
                     self.expr(object, state);
@@ -1064,6 +1137,146 @@ impl FunctionChecker<'_> {
         state.loans.retain(|loan| loan.holder != Some(id));
     }
 
+    fn consume_field(&mut self, id: Span, path: Vec<String>, at: Span, state: &mut State) {
+        if let Some(slot) = state.slots.get_mut(&id) {
+            slot.moved_fields.insert(path, Life::Moved(at));
+        }
+    }
+
+    fn expire_dead_loans(&self, statement: &Stmt, state: &mut State) {
+        let live = self
+            .reference_liveness
+            .after
+            .get(&stmt_span(statement))
+            .cloned()
+            .unwrap_or_default();
+        self.expire_loans_not_in(state, &live);
+    }
+
+    fn expire_dead_loans_before_block(&self, parent: &Stmt, block: &[Stmt], state: &mut State) {
+        let live = block
+            .first()
+            .and_then(|statement| self.reference_liveness.before.get(&stmt_span(statement)))
+            .or_else(|| self.reference_liveness.after.get(&stmt_span(parent)))
+            .cloned()
+            .unwrap_or_default();
+        self.expire_loans_not_in(state, &live);
+    }
+
+    fn expire_loans_not_in(&self, state: &mut State, live: &HashSet<Span>) {
+        let mut active_references = live.clone();
+        loop {
+            let mut changed = false;
+            for loan in &state.loans {
+                if loan
+                    .holder
+                    .is_some_and(|holder| active_references.contains(&holder))
+                {
+                    if let Some(parent) = loan.parent {
+                        if state
+                            .slots
+                            .get(&parent)
+                            .is_some_and(|slot| matches!(slot.ty, Ty::Ref { .. }))
+                        {
+                            changed |= active_references.insert(parent);
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        state.loans.retain(|loan| {
+            loan.holder
+                .is_some_and(|holder| active_references.contains(&holder))
+        });
+    }
+
+    fn check_partial_access(
+        &mut self,
+        id: Span,
+        path: &[String],
+        whole_value: bool,
+        at: Span,
+        state: &State,
+    ) {
+        let Some(slot) = state.slots.get(&id) else {
+            return;
+        };
+        let moved = slot.moved_fields.iter().find(|(moved_path, life)| {
+            if matches!(life, Life::Live) {
+                return false;
+            }
+            is_prefix(moved_path, path) || (whole_value && is_prefix(path, moved_path))
+        });
+        let Some((moved_path, life)) = moved else {
+            return;
+        };
+        let field = format!("{}.{}", slot.name, moved_path.join("."));
+        let subject = path_name(&slot.name, path);
+        match life {
+            Life::Moved(move_at) => {
+                let message = if whole_value && path.is_empty() {
+                    format!(
+                        "cannot use partially moved aggregate `{}`; field `{}` was moved",
+                        slot.name, field
+                    )
+                } else {
+                    format!("cannot access `{subject}` because `{field}` was moved")
+                };
+                self.report(
+                    message,
+                    at,
+                    Some(("field was moved here".into(), *move_at)),
+                    Some("reinitialize the moved field or the entire aggregate before using it"),
+                )
+            }
+            Life::MaybeMoved(move_at) => {
+                let message = if whole_value && path.is_empty() {
+                    format!(
+                        "cannot use partially moved aggregate `{}`; field `{}` may have been moved",
+                        slot.name, field
+                    )
+                } else {
+                    format!("cannot access `{subject}` because `{field}` may have been moved")
+                };
+                self.report(
+                    message,
+                    at,
+                    Some(("field may have been moved on this path".into(), *move_at)),
+                    Some("reinitialize the field on every path before using it"),
+                )
+            }
+            Life::Live => {}
+        }
+    }
+
+    fn reinitialize_field(&mut self, id: Span, path: &[String], at: Span, state: &mut State) {
+        let Some(slot) = state.slots.get_mut(&id) else {
+            return;
+        };
+        if let Some((ancestor, Life::Moved(move_at) | Life::MaybeMoved(move_at))) =
+            slot.moved_fields.iter().find(|(moved, life)| {
+                moved.len() < path.len() && is_prefix(moved, path) && !matches!(life, Life::Live)
+            })
+        {
+            self.report(
+                format!(
+                    "cannot reinitialize `{}` because its containing field was moved",
+                    path_name(&slot.name, path)
+                ),
+                at,
+                Some(("containing field was moved here".into(), *move_at)),
+                Some("reinitialize the containing field or the whole aggregate"),
+            );
+            let _ = ancestor;
+            return;
+        }
+        slot.moved_fields
+            .retain(|moved, _| !(path.len() <= moved.len() && is_prefix(path, moved)));
+    }
+
     fn end_scope(&mut self, state: &mut State, scope: usize, at: Span) {
         if scope >= self.scopes.len() {
             return;
@@ -1077,6 +1290,22 @@ impl FunctionChecker<'_> {
                     "reference escapes the scope of its referent",
                     at,
                     Some(("referent is declared here".into(), loan.origin)),
+                    Some("keep the reference inside the referent's scope"),
+                );
+            }
+        }
+        for (holder, slot) in &state.slots {
+            if let Some(origin) = slot
+                .reference_origin
+                .filter(|origin| locals.contains(origin) && !locals.contains(holder))
+            {
+                self.report(
+                    format!(
+                        "reference `{}` escapes the scope of its referent",
+                        slot.name
+                    ),
+                    at,
+                    Some(("referent is declared here".into(), origin)),
                     Some("keep the reference inside the referent's scope"),
                 );
             }
@@ -1123,6 +1352,30 @@ fn reference_owner(expr: &Expr, info: &AnalysisInfo) -> Option<Span> {
             operand,
         } => reference_owner(operand, info),
         _ => None,
+    }
+}
+
+fn place_field_path(expr: &Expr) -> Option<Vec<String>> {
+    match &expr.kind {
+        ExprKind::Name(_) => Some(Vec::new()),
+        ExprKind::Field { object, field } => {
+            let mut path = place_field_path(object)?;
+            path.push(field.name.clone());
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+fn is_prefix(prefix: &[String], value: &[String]) -> bool {
+    prefix.len() <= value.len() && prefix.iter().zip(value).all(|(left, right)| left == right)
+}
+
+fn path_name(root: &str, path: &[String]) -> String {
+    if path.is_empty() {
+        root.to_owned()
+    } else {
+        format!("{root}.{}", path.join("."))
     }
 }
 
@@ -1248,12 +1501,46 @@ fn join(base: State, left: State, right: State) -> State {
             | (Life::MaybeMoved(a), _)
             | (_, Life::MaybeMoved(a)) => Life::MaybeMoved(*a),
         };
-        if slot.reference_origin.is_none() {
-            slot.reference_origin = left
-                .slots
-                .get(id)
-                .and_then(|s| s.reference_origin)
-                .or_else(|| right.slots.get(id).and_then(|s| s.reference_origin));
+        let left_fields = left.slots.get(id).map(|s| &s.moved_fields);
+        let right_fields = right.slots.get(id).map(|s| &s.moved_fields);
+        let field_paths: HashSet<Vec<String>> = left_fields
+            .into_iter()
+            .flat_map(|fields| fields.keys().cloned())
+            .chain(
+                right_fields
+                    .into_iter()
+                    .flat_map(|fields| fields.keys().cloned()),
+            )
+            .collect();
+        slot.moved_fields.clear();
+        for path in field_paths {
+            let left_life = left_fields
+                .and_then(|fields| fields.get(&path))
+                .unwrap_or(&Life::Live);
+            let right_life = right_fields
+                .and_then(|fields| fields.get(&path))
+                .unwrap_or(&Life::Live);
+            let life = match (left_life, right_life) {
+                (Life::Live, Life::Live) => continue,
+                (Life::Moved(a), Life::Moved(b)) => {
+                    Life::Moved(if a.start <= b.start { *a } else { *b })
+                }
+                (Life::Moved(a), _)
+                | (_, Life::Moved(a))
+                | (Life::MaybeMoved(a), _)
+                | (_, Life::MaybeMoved(a)) => Life::MaybeMoved(*a),
+            };
+            slot.moved_fields.insert(path, life);
+        }
+        let left_slot = left.slots.get(id);
+        let right_slot = right.slots.get(id);
+        if matches!(slot.ty, Ty::Ref { .. }) {
+            let left_origin = left_slot.and_then(|s| s.reference_origin);
+            let right_origin = right_slot.and_then(|s| s.reference_origin);
+            slot.reference_ambiguous = left_slot.is_some_and(|s| s.reference_ambiguous)
+                || right_slot.is_some_and(|s| s.reference_ambiguous)
+                || left_origin != right_origin;
+            slot.reference_origin = (!slot.reference_ambiguous).then_some(left_origin).flatten();
         }
     }
     out.loans = left
@@ -1269,12 +1556,14 @@ fn join(base: State, left: State, right: State) -> State {
 fn states_equivalent(left: &State, right: &State) -> bool {
     left.slots.len() == right.slots.len()
         && left.slots.iter().all(|(id, slot)| {
-            right
-                .slots
-                .get(id)
-                .is_some_and(|other| slot.life == other.life)
+            right.slots.get(id).is_some_and(|other| {
+                slot.life == other.life
+                    && slot.moved_fields == other.moved_fields
+                    && slot.reference_origin == other.reference_origin
+                    && slot.reference_ambiguous == other.reference_ambiguous
+            })
         })
-        && left.loans.len() == right.loans.len()
+        && left.loans.iter().collect::<HashSet<_>>() == right.loans.iter().collect::<HashSet<_>>()
 }
 
 fn stmt_span(stmt: &Stmt) -> Span {
@@ -1286,4 +1575,222 @@ fn stmt_span(stmt: &Stmt) -> Span {
         Stmt::Each { name, .. } => name.span,
         Stmt::Expr(expr) => expr.span,
     }
+}
+
+fn reference_liveness(block: &[Stmt], info: &AnalysisInfo) -> ReferenceLiveness {
+    let mut liveness = ReferenceLiveness::default();
+    live_block(block, &HashSet::new(), info, &mut liveness);
+    liveness
+}
+
+fn live_block(
+    block: &[Stmt],
+    live_out: &HashSet<Span>,
+    info: &AnalysisInfo,
+    liveness: &mut ReferenceLiveness,
+) -> HashSet<Span> {
+    let reachable_len = block
+        .iter()
+        .position(definitely_terminates)
+        .map_or(block.len(), |index| index + 1);
+    let mut live = if reachable_len < block.len() {
+        HashSet::new()
+    } else {
+        live_out.clone()
+    };
+    for statement in block[..reachable_len].iter().rev() {
+        let after = if definitely_terminates(statement) {
+            HashSet::new()
+        } else {
+            live.clone()
+        };
+        let before = live_statement(statement, &after, info, liveness);
+        liveness.after.insert(stmt_span(statement), after);
+        liveness.before.insert(stmt_span(statement), before.clone());
+        live = before;
+    }
+    live
+}
+
+fn live_statement(
+    statement: &Stmt,
+    live_out: &HashSet<Span>,
+    info: &AnalysisInfo,
+    liveness: &mut ReferenceLiveness,
+) -> HashSet<Span> {
+    match statement {
+        Stmt::Binding(binding) => {
+            let mut live = live_out.clone();
+            if info
+                .expression_types
+                .get(&binding.value.span)
+                .is_some_and(|ty| matches!(ty, Ty::Ref { .. }))
+            {
+                live.remove(&binding.name.span);
+            }
+            add_reference_uses(&binding.value, info, &mut live);
+            live
+        }
+        Stmt::Assign { target, value } => {
+            let mut live = live_out.clone();
+            if let ExprKind::Name(name) = &target.kind {
+                if info
+                    .expression_types
+                    .get(&target.span)
+                    .is_some_and(|ty| matches!(ty, Ty::Ref { .. }))
+                {
+                    if let Some(ResolvedIdentifier::Local(id)) = info.resolved_names.get(&name.span)
+                    {
+                        live.remove(id);
+                    }
+                }
+            } else {
+                add_reference_uses(target, info, &mut live);
+            }
+            add_reference_uses(value, info, &mut live);
+            live
+        }
+        Stmt::Give(value, _) => {
+            let mut live = HashSet::new();
+            if let Some(value) = value {
+                add_reference_uses(value, info, &mut live);
+            }
+            live
+        }
+        Stmt::When {
+            condition,
+            then,
+            otherwise,
+        } => {
+            let then_in = live_block(then, live_out, info, liveness);
+            let otherwise_in = otherwise.as_ref().map_or_else(
+                || live_out.clone(),
+                |block| live_block(block, live_out, info, liveness),
+            );
+            let mut live = then_in;
+            live.extend(otherwise_in);
+            add_reference_uses(condition, info, &mut live);
+            live
+        }
+        Stmt::While { condition, body } => {
+            if matches!(condition.kind, ExprKind::Bool(false)) {
+                let mut live = live_out.clone();
+                add_reference_uses(condition, info, &mut live);
+                return live;
+            }
+            let mut head = live_out.clone();
+            add_reference_uses(condition, info, &mut head);
+            loop {
+                let body_in = live_block(body, &head, info, liveness);
+                let mut next = live_out.clone();
+                next.extend(body_in);
+                add_reference_uses(condition, info, &mut next);
+                if next == head {
+                    return next;
+                }
+                head = next;
+            }
+        }
+        Stmt::Each { iterable, body, .. } => {
+            let mut head = live_out.clone();
+            loop {
+                let body_in = live_block(body, &head, info, liveness);
+                let mut next = live_out.clone();
+                next.extend(body_in);
+                if next == head {
+                    break;
+                }
+                head = next;
+            }
+            add_reference_uses(iterable, info, &mut head);
+            head
+        }
+        Stmt::Expr(expr) => {
+            let mut live = live_out.clone();
+            add_reference_uses(expr, info, &mut live);
+            live
+        }
+    }
+}
+
+fn add_reference_uses(expr: &Expr, info: &AnalysisInfo, live: &mut HashSet<Span>) {
+    match &expr.kind {
+        ExprKind::Name(name)
+            if info
+                .expression_types
+                .get(&expr.span)
+                .is_some_and(|ty| matches!(ty, Ty::Ref { .. })) =>
+        {
+            if let Some(ResolvedIdentifier::Local(id)) = info.resolved_names.get(&name.span) {
+                live.insert(*id);
+            }
+        }
+        ExprKind::Str(parts) => {
+            for part in parts {
+                if let ast::StringPart::Expr(expr) = part {
+                    add_reference_uses(expr, info, live);
+                }
+            }
+        }
+        ExprKind::List(items) => {
+            for item in items {
+                add_reference_uses(item, info, live);
+            }
+        }
+        ExprKind::Map(entries) => {
+            for (key, value) in entries {
+                add_reference_uses(key, info, live);
+                add_reference_uses(value, info, live);
+            }
+        }
+        ExprKind::Struct { fields, .. } => {
+            for (_, value) in fields {
+                add_reference_uses(value, info, live);
+            }
+        }
+        ExprKind::Unary { operand, .. } | ExprKind::Try(operand) => {
+            add_reference_uses(operand, info, live)
+        }
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+        } => {
+            add_reference_uses(left, info, live);
+            add_reference_uses(right, info, live);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            add_reference_uses(callee, info, live);
+            for arg in args {
+                add_reference_uses(arg, info, live);
+            }
+        }
+        ExprKind::Field { object, .. } => add_reference_uses(object, info, live),
+        ExprKind::Index { object, index } => {
+            add_reference_uses(object, info, live);
+            add_reference_uses(index, info, live);
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Char(_)
+        | ExprKind::Name(_) => {}
+    }
+}
+
+fn definitely_terminates(statement: &Stmt) -> bool {
+    match statement {
+        Stmt::Give(_, _) => true,
+        Stmt::When {
+            then, otherwise, ..
+        } => otherwise.as_ref().is_some_and(|otherwise| {
+            definitely_terminates_block(then) && definitely_terminates_block(otherwise)
+        }),
+        Stmt::While { condition, .. } => matches!(condition.kind, ExprKind::Bool(true)),
+        Stmt::Binding(_) | Stmt::Assign { .. } | Stmt::Each { .. } | Stmt::Expr(_) => false,
+    }
+}
+
+fn definitely_terminates_block(block: &[Stmt]) -> bool {
+    block.iter().any(definitely_terminates)
 }
