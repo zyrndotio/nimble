@@ -21,6 +21,39 @@ fn lowers_typed_function_and_expression() {
 }
 
 #[test]
+fn lowers_and_validates_field_and_index_stores() {
+    let source = "module stores\ntype Point { x: Integer }\nfn main() { var point = Point { x: 1 }\nvar values: List<Integer> = [2]\npoint.x = 3\nvalues[0] = point.x }";
+    let (program, info) = analyze_with_info(source).unwrap();
+    let module = ir::lower(&program, &info).unwrap();
+    let stores = module.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| matches!(instruction.kind, ir::InstructionKind::StorePlace { .. }))
+        .count();
+    assert_eq!(stores, 2);
+    assert!(
+        ir::validate(&module).is_empty(),
+        "{:?}",
+        ir::validate(&module)
+    );
+
+    let mut invalid = module;
+    let store = invalid.functions[0]
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+        .find(|instruction| matches!(instruction.kind, ir::InstructionKind::StorePlace { .. }))
+        .unwrap();
+    if let ir::InstructionKind::StorePlace { value, .. } = &mut store.kind {
+        *value = ir::Operand::Constant(ir::Constant::Boolean(true));
+    }
+    assert!(ir::validate(&invalid)
+        .iter()
+        .any(|diagnostic| diagnostic.message.contains("assignment value has type")));
+}
+
+#[test]
 fn lowers_branch_control_flow() {
     let (program, info) = analyze_with_info(
         "module t\nfn f(test: Boolean) { when test { let x = 1 } otherwise { let y = 2 } }\n",
@@ -263,6 +296,7 @@ fn f() -> Integer {
     give x
 }
 "#;
+
     let (program, info) = analyze_with_info(source).unwrap();
     assert_eq!(info.functions[0].result, ir::Ty::Integer);
     assert_eq!(info.globals[0].ty, ir::Ty::Integer);

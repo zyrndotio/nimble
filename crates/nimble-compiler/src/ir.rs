@@ -37,6 +37,16 @@ pub enum PlaceRef {
     Local(LocalId),
     Parameter(u32),
 }
+/// A mutable storage location, independent of parser AST nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Place {
+    Local(LocalId),
+    Parameter(u32),
+    Global(String),
+    Deref(Operand),
+    Field { base: Box<Place>, name: String },
+    Index { base: Box<Place>, index: Operand },
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -64,6 +74,10 @@ pub enum InstructionKind {
     },
     StoreThrough {
         reference: Operand,
+        value: Operand,
+    },
+    StorePlace {
+        place: Place,
         value: Operand,
     },
     Binary {
@@ -490,11 +504,19 @@ pub fn validate(module: &Module) -> Vec<Diagnostic> {
                     InstructionKind::Write(..)
                         | InstructionKind::WriteGlobal { .. }
                         | InstructionKind::StoreThrough { .. }
+                        | InstructionKind::StorePlace { .. }
                         | InstructionKind::IterAdvance { .. }
                 ) && inst.ty != Ty::Unit
                 {
                     errors.push(Diagnostic::typing(
                         "side-effect instruction must have Unit type",
+                        inst.span,
+                    ));
+                }
+                if matches!(inst.kind, InstructionKind::StorePlace { .. }) && inst.result.is_some()
+                {
+                    errors.push(Diagnostic::typing(
+                        "projected store cannot define a value",
                         inst.span,
                     ));
                 }
@@ -739,6 +761,47 @@ pub fn validate(module: &Module) -> Vec<Diagnostic> {
                                 "store target must be a mutable reference",
                                 inst.span,
                             )),
+                        }
+                        Some(Ty::Unit)
+                    }
+                    InstructionKind::StorePlace { place, value } => {
+                        for operand in place_operands(place) {
+                            let _ = check_operand!(operand, inst.span);
+                        }
+                        let found = check_operand!(value, inst.span);
+                        let expected = resolve_place_type(
+                            place,
+                            &function.params,
+                            &function.locals,
+                            &globals,
+                            &module.types,
+                            &defs,
+                            inst.span,
+                            &mut errors,
+                        );
+                        if let Some(local) = place_local_root(place) {
+                            check_local_read(local, &assigned, inst.span, &mut errors);
+                        }
+                        if let Some((expected, mutable)) = expected {
+                            if !mutable {
+                                errors.push(Diagnostic::typing(
+                                    "assignment target is not mutable",
+                                    inst.span,
+                                ));
+                            }
+                            if found
+                                .as_ref()
+                                .is_some_and(|found| !compatible(&expected, found))
+                            {
+                                errors.push(Diagnostic::typing(
+                                    format!(
+                                        "assignment value has type {:?}, expected {:?}",
+                                        found.unwrap(),
+                                        expected
+                                    ),
+                                    inst.span,
+                                ));
+                            }
                         }
                         Some(Ty::Unit)
                     }
@@ -1221,6 +1284,7 @@ pub fn validate(module: &Module) -> Vec<Diagnostic> {
                             InstructionKind::Write(..)
                                 | InstructionKind::WriteGlobal { .. }
                                 | InstructionKind::StoreThrough { .. }
+                                | InstructionKind::StorePlace { .. }
                                 | InstructionKind::IterAdvance { .. }
                         )
                     {
@@ -1417,6 +1481,133 @@ fn operand_type(
         Operand::Local(i) => locals.iter().find(|l| l.id == *i).map(|l| l.ty.clone()),
         Operand::Global(n) => globals.get(n.as_str()).map(|g| g.ty.clone()),
         Operand::Value(_) => None,
+    }
+}
+fn place_operands(place: &Place) -> Vec<&Operand> {
+    match place {
+        Place::Deref(reference) => vec![reference],
+        Place::Field { base, .. } => place_operands(base),
+        Place::Index { base, index } => {
+            let mut operands = place_operands(base);
+            operands.push(index);
+            operands
+        }
+        Place::Local(_) | Place::Parameter(_) | Place::Global(_) => Vec::new(),
+    }
+}
+fn place_local_root(place: &Place) -> Option<LocalId> {
+    match place {
+        Place::Local(local) => Some(*local),
+        Place::Field { base, .. } | Place::Index { base, .. } => place_local_root(base),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_place_type(
+    place: &Place,
+    params: &[Parameter],
+    locals: &[Local],
+    globals: &std::collections::HashMap<&str, &Global>,
+    types: &[TypeDecl],
+    defs: &HashMap<ValueId, (BlockId, usize, Ty, Span)>,
+    span: Span,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<(Ty, bool)> {
+    let operand_ty = |operand: &Operand| match operand {
+        Operand::Constant(c) => Some(constant_type(c)),
+        Operand::Local(id) => locals
+            .iter()
+            .find(|local| local.id == *id)
+            .map(|local| local.ty.clone()),
+        Operand::Parameter(id) => params.get(*id as usize).map(|param| param.ty.clone()),
+        Operand::Global(name) => globals.get(name.as_str()).map(|global| global.ty.clone()),
+        Operand::Value(id) => defs.get(id).map(|(_, _, ty, _)| ty.clone()),
+    };
+    match place {
+        Place::Local(id) => locals
+            .iter()
+            .find(|local| local.id == *id)
+            .map(|local| (local.ty.clone(), local.mutable))
+            .or_else(|| {
+                errors.push(Diagnostic::typing(
+                    format!("assignment references unknown local {}", id.0),
+                    span,
+                ));
+                None
+            }),
+        Place::Parameter(id) => params
+            .get(*id as usize)
+            .map(|param| (param.ty.clone(), false))
+            .or_else(|| {
+                errors.push(Diagnostic::typing(
+                    format!("assignment parameter index {id} is out of range"),
+                    span,
+                ));
+                None
+            }),
+        Place::Global(name) => globals
+            .get(name.as_str())
+            .map(|global| (global.ty.clone(), global.mutable))
+            .or_else(|| {
+                errors.push(Diagnostic::typing(
+                    format!("assignment references unknown global `{name}`"),
+                    span,
+                ));
+                None
+            }),
+        Place::Deref(reference) => match operand_ty(reference) {
+            Some(Ty::Ref { mutable, inner }) => Some((*inner, mutable)),
+            Some(_) => {
+                errors.push(Diagnostic::typing(
+                    "assignment dereference must be a reference",
+                    span,
+                ));
+                None
+            }
+            None => None,
+        },
+        Place::Field { base, name } => {
+            let (base_ty, mutable) =
+                resolve_place_type(base, params, locals, globals, types, defs, span, errors)?;
+            match field_type(Some(&base_ty), name, types) {
+                Some(field) => Some((field, mutable)),
+                None => {
+                    errors.push(Diagnostic::typing(
+                        format!("unknown struct field `{name}` in assignment"),
+                        span,
+                    ));
+                    None
+                }
+            }
+        }
+        Place::Index { base, index } => {
+            let (base_ty, mutable) =
+                resolve_place_type(base, params, locals, globals, types, defs, span, errors)?;
+            if operand_ty(index) != Some(Ty::Integer) {
+                errors.push(Diagnostic::typing(
+                    "assignment index must have type Integer",
+                    span,
+                ));
+            }
+            match base_ty {
+                Ty::List(element) | Ty::Array(element, _) => Some((*element, mutable)),
+                Ty::Map(_, _) => {
+                    errors.push(Diagnostic::typing(
+                        "map index assignment is not supported",
+                        span,
+                    ));
+                    None
+                }
+                _ => {
+                    errors.push(Diagnostic::typing(
+                        "indexed assignment requires a list or array",
+                        span,
+                    ));
+                    None
+                }
+            }
+        }
     }
 }
 fn validate_binary(
@@ -1808,6 +1999,61 @@ impl<'a, 'e> Lower<'a, 'e> {
         });
         Operand::Value(id)
     }
+    fn lower_place(&mut self, expr: &ast::Expr) -> Option<Place> {
+        match &expr.kind {
+            ast::ExprKind::Name(name) => match self.info.resolved_names.get(&name.span) {
+                Some(crate::semantic::ResolvedIdentifier::Local(declaration)) => self
+                    .locals
+                    .get(declaration)
+                    .map(|(id, _)| Place::Local(*id))
+                    .or_else(|| {
+                        self.params
+                            .get(declaration)
+                            .map(|(index, _)| Place::Parameter(*index))
+                    }),
+                Some(crate::semantic::ResolvedIdentifier::Global(index)) => self
+                    .info
+                    .globals
+                    .get(*index)
+                    .map(|global| Place::Global(global.name.clone())),
+                _ => None,
+            },
+            ast::ExprKind::Unary {
+                op: ast::UnaryOp::Deref,
+                operand,
+            } => Some(Place::Deref(self.expr(operand).0)),
+            ast::ExprKind::Field { object, field } => {
+                let base = if matches!(
+                    self.info.expression_types.get(&object.span),
+                    Some(Ty::Ref { .. })
+                ) {
+                    Place::Deref(self.expr(object).0)
+                } else {
+                    self.lower_place(object)?
+                };
+                Some(Place::Field {
+                    base: Box::new(base),
+                    name: field.name.clone(),
+                })
+            }
+            ast::ExprKind::Index { object, index } => {
+                let base = if matches!(
+                    self.info.expression_types.get(&object.span),
+                    Some(Ty::Ref { .. })
+                ) {
+                    Place::Deref(self.expr(object).0)
+                } else {
+                    self.lower_place(object)?
+                };
+                let index = self.expr(index).0;
+                Some(Place::Index {
+                    base: Box::new(base),
+                    index,
+                })
+            }
+            _ => None,
+        }
+    }
     fn function(&mut self, f: &ast::Function) -> Option<Function> {
         let signature = self
             .info
@@ -1920,18 +2166,36 @@ impl<'a, 'e> Lower<'a, 'e> {
                     operand,
                 } = &target.kind
                 {
-                    let (reference, _) = self.expr(operand);
                     let (value, _) = self.expr(value);
+                    let (reference, _) = self.expr(operand);
                     self.blocks[self.current].instructions.push(Instruction {
                         result: None,
                         ty: Ty::Unit,
                         kind: InstructionKind::StoreThrough { reference, value },
                         span: target.span,
                     });
+                } else if matches!(
+                    target.kind,
+                    ast::ExprKind::Field { .. } | ast::ExprKind::Index { .. }
+                ) {
+                    let (value, _) = self.expr(value);
+                    if let Some(place) = self.lower_place(target) {
+                        self.blocks[self.current].instructions.push(Instruction {
+                            result: None,
+                            ty: Ty::Unit,
+                            kind: InstructionKind::StorePlace { place, value },
+                            span: target.span,
+                        });
+                    } else {
+                        self.unsupported(
+                            target.span,
+                            "assignment target is not a supported storage location",
+                        );
+                    }
                 } else {
                     self.unsupported(
                         target.span,
-                        "field and indexed assignments are not supported by IR lowering yet",
+                        "assignment target is not a supported storage location",
                     );
                 }
             }
@@ -2340,7 +2604,15 @@ impl<'a, 'e> Lower<'a, 'e> {
                         }
                     }
                 }
-                let (object, _) = self.expr(object);
+                let object_span = object.span;
+                let (mut object, object_ty) = self.expr(object);
+                if let Ty::Ref { inner, .. } = object_ty {
+                    object = self.emit(
+                        InstructionKind::Deref { operand: object },
+                        *inner,
+                        object_span,
+                    );
+                }
                 let ty = self
                     .info
                     .expression_types
@@ -2397,7 +2669,16 @@ impl<'a, 'e> Lower<'a, 'e> {
                 );
             }
             ast::ExprKind::Index { object, index } => {
-                let (object, _) = self.expr(object);
+                let (mut object_operand, object_ty) = self.expr(object);
+                if let Ty::Ref { inner, .. } = object_ty {
+                    object_operand = self.emit(
+                        InstructionKind::Deref {
+                            operand: object_operand,
+                        },
+                        *inner,
+                        object.span,
+                    );
+                }
                 let (index, _) = self.expr(index);
                 let ty = self
                     .info
@@ -2406,7 +2687,14 @@ impl<'a, 'e> Lower<'a, 'e> {
                     .cloned()
                     .unwrap_or(Ty::Error);
                 return (
-                    self.emit(InstructionKind::Index { object, index }, ty.clone(), e.span),
+                    self.emit(
+                        InstructionKind::Index {
+                            object: object_operand,
+                            index,
+                        },
+                        ty.clone(),
+                        e.span,
+                    ),
                     ty,
                 );
             }

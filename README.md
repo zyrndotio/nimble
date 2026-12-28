@@ -22,6 +22,8 @@ rules, tracks partial moves of named struct fields, and checks lexical
 shared/exclusive loans with control-flow-aware last-use expiration and lexical
 escape checks. Its limitations are documented in
 [Phase 5 ownership](docs/phase5-ownership.md).
+Mutable struct fields and list/array elements can be assigned through the
+validated IR, bytecode, and VM pipeline. Map index assignment remains rejected.
 Relationship behavior and asynchronous execution are not implemented. See
 [Phase 4 architecture](docs/phase4-bytecode.md) for VM scope and limitations.
 Type and conversion rules:

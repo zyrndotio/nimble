@@ -116,3 +116,77 @@ fn vm_executes_structs_enums_and_collections_when_supported() {
     let (output, _) = execute(source);
     assert_eq!(output, "442");
 }
+
+#[test]
+fn vm_executes_nested_field_and_indexed_assignments() {
+    let source = include_str!("../../../examples/mutation.nimble");
+    let (output, _) = execute(source);
+    assert_eq!(output, "oldnew79");
+    let bytecode = compile_bytecode(source).unwrap();
+    let listing = bytecode.to_string();
+    assert!(listing.contains("StorePlace"));
+}
+
+#[test]
+fn indexed_assignment_reports_runtime_bounds_errors() {
+    let module = compile_bytecode(
+        "module bounds\nfn main() { var values: List<Integer> = [1]\nlet index = 4\nvalues[index] = 2 }",
+    )
+    .unwrap();
+    let mut vm = Vm::new(&module, Config::default()).unwrap();
+    let error = vm.run_main().unwrap_err();
+    assert!(error.message.contains("out of bounds"));
+    assert!(error.span.is_some());
+}
+
+#[test]
+fn array_assignment_works_and_map_assignment_is_rejected() {
+    assert_eq!(
+        execute("module array_store\nuse standard.console\nfn main() { var values: Array<Integer, 2> = [3, 4]\nvalues[0] = 8\nconsole.write(values[0]) }").0,
+        "8"
+    );
+    let errors = nimble_compiler::compile_bytecode(
+        "module map_store\nfn main() { var values: Map<Text, Integer> = { \"one\": 1 }\nvalues[\"one\"] = 2 }",
+    )
+    .unwrap_err();
+    assert!(errors
+        .iter()
+        .any(|error| error.message.contains("map index assignment")));
+}
+
+#[test]
+fn bytecode_verifier_rejects_invalid_projected_stores() {
+    let mut module = compile_bytecode(
+        "module invalid_store\nfn main() { var values: List<Integer> = [1]\nvalues[0] = 2 }",
+    )
+    .unwrap();
+    let store = module.functions[0]
+        .code
+        .iter_mut()
+        .find_map(|located| match &mut located.instruction {
+            bytecode::Instruction::StorePlace { place, .. } => Some(place),
+            _ => None,
+        })
+        .unwrap();
+    *store = bytecode::StoragePlace::Local(u32::MAX);
+    assert!(bytecode::validate(&module)
+        .iter()
+        .any(|diagnostic| diagnostic.message.contains("local index")));
+}
+
+#[test]
+fn mutable_reference_can_update_a_field_but_shared_reference_cannot() {
+    let source = "module reference_store\nuse standard.console\ntype Point { x: Integer }\nfn update(point: &mut Point) { point.x = point.x + 5 }\nfn main() { var point = Point { x: 1 }\nupdate(&mut point)\nconsole.write(point.x) }";
+    assert_eq!(execute(source).0, "6");
+    let invalid = "module shared_store\ntype Point { x: Integer }\nfn update(point: &Point) { point.x = 6 }\nfn main() { var point = Point { x: 1 }\nupdate(&point) }";
+    assert!(nimble_compiler::compile_bytecode(invalid).is_err());
+
+    let list_source = "module list_reference\nuse standard.console\nfn update(values: &mut List<Integer>) { values[0] = values[0] + 1 }\nfn main() { var values: List<Integer> = [2]\nupdate(&mut values)\nconsole.write(values[0]) }";
+    assert_eq!(execute(list_source).0, "3");
+}
+
+#[test]
+fn projected_stores_execute_across_branches_and_loop_back_edges() {
+    let source = "module control_store\nuse standard.console\ntype Point { x: Integer }\nfn main() { var point = Point { x: 1 }\nwhen true { point.x = 4 } otherwise { point.x = 9 }\nvar index = 0\nwhile index < 2 { point.x = point.x + 1\nindex = index + 1 }\nconsole.write(point.x) }";
+    assert_eq!(execute(source).0, "6");
+}

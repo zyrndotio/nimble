@@ -247,6 +247,34 @@ fn nested_field_moves_reinitialize_and_join_per_field() {
 }
 
 #[test]
+fn projected_reinitialization_preserves_sibling_ownership() {
+    ok(&module(
+        "type Inner { text: Text, count: Integer }\ntype Outer { inner: Inner, flag: Boolean }\nfn main() { var value = Outer { inner: Inner { text: \"before\", count: 3 }, flag: true }\nlet moved = value.inner.text\nvalue.inner.text = \"after\"\nconsole.write(value.inner.count)\nconsole.write(value.inner.text) }",
+    ));
+    has(
+        &module("type Point { x: Integer }\nfn main() { let point = Point { x: 1 }\npoint.x = 2 }"),
+        "cannot assign",
+    );
+}
+
+#[test]
+fn indexed_mutation_obeys_active_loans_and_rejects_maps() {
+    ok(&module(
+        "fn main() { var values: List<Integer> = [1, 2]\nvalues[0] = 3\nconsole.write(values[0]) }",
+    ));
+    has(
+        &module("fn main() { var values: List<Integer> = [1]\nlet reference = &values\nvalues[0] = 2\nconsole.write(reference[0]) }"),
+        "borrowed",
+    );
+    has(
+        &module(
+            "fn main() { var values: Map<Text, Integer> = { \"one\": 1 }\nvalues[\"one\"] = 2 }",
+        ),
+        "map index assignment is not supported",
+    );
+}
+
+#[test]
 fn diagnostic_points_at_use_and_move_locations() {
     let source = module("fn main() { let value = \"x\"\nlet moved = value\nconsole.write(value) }");
     let error = errors(&source)

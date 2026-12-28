@@ -356,6 +356,21 @@ impl FunctionChecker<'_> {
                         }
                     }
                     ExprKind::Field { object, .. } | ExprKind::Index { object, .. } => {
+                        if let ExprKind::Index { index, .. } = &target.kind {
+                            self.expr(index, state);
+                            let mut collection_ty = self.ty(object);
+                            while let Ty::Ref { inner, .. } = collection_ty {
+                                collection_ty = *inner;
+                            }
+                            if matches!(collection_ty, Ty::Map(_, _)) {
+                                self.report(
+                                    "map index assignment is not supported",
+                                    target.span,
+                                    None,
+                                    Some("use a supported struct field, list, or array assignment"),
+                                );
+                            }
+                        }
                         let object_is_reference = matches!(self.ty(object), Ty::Ref { .. });
                         let reference_value =
                             object_is_reference.then(|| self.borrowed_expr(object, state));

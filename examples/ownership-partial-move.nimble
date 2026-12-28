@@ -9,4 +9,6 @@ fn main() {
     let old_name = person.name
     console.write(old_name)
     console.write(person.age)
+    person.name = "Nimble"
+    console.write(person.name)
 }

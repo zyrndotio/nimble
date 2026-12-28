@@ -117,7 +117,16 @@ fn ownership_examples_check_and_execute_with_move_diagnostics() {
 
     let (code, stdout, stderr) = nimble(&["run", "ownership-partial-move.nimble"]);
     assert_eq!(code, 0, "{stderr}");
-    assert_eq!(stdout, "Nim12");
+    assert_eq!(stdout, "Nim12Nimble");
+
+    let (code, stdout, stderr) = nimble(&["run", "mutation.nimble"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "oldnew79");
+
+    let (code, stdout, stderr) = nimble(&["check", "mutation-invalid-map.nimble"]);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("map index assignment is not supported"));
 
     let (code, stdout, stderr) = nimble(&["check", "ownership-invalid-move.nimble"]);
     assert_eq!(code, 1);

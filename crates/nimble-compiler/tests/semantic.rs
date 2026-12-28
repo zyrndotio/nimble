@@ -155,9 +155,11 @@ fn nested_scopes_and_shadowing() {
 #[test]
 fn valid_and_invalid_assignments() {
     ok(&body("var a = 1\na = 2"));
-    ok(&body(
-        "var a = [1]\na[0] = 2\nvar m = { \"k\": 1 }\nm[\"k\"] = 2",
-    ));
+    ok(&body("var a = [1]\na[0] = 2"));
+    one(
+        &body("var m = { \"k\": 1 }\nm[\"k\"] = 2"),
+        "map index assignment is not supported",
+    );
     ok(&module(
         "type P { x: Integer }\nfn f() { var p = P { x: 1 }\np.x = 2 }",
     ));

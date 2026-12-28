@@ -1,6 +1,8 @@
 //! Safe, fuel-limited first Nimble bytecode virtual machine.
 use crate::{
-    bytecode::{self, Builtin, Constant, Function, Instruction, Module, Operand, Place},
+    bytecode::{
+        self, Builtin, Constant, Function, Instruction, Module, Operand, Place, StoragePlace,
+    },
     diagnostic::Span,
     ir::BinOp,
 };
@@ -100,6 +102,50 @@ impl Value {
         }
     }
 }
+
+fn assign_projected(
+    root: &mut Value,
+    projections: &[Projection],
+    replacement: Value,
+    span: Option<Span>,
+) -> Result<(), RuntimeError> {
+    let Some((first, rest)) = projections.split_first() else {
+        *root = replacement;
+        return Ok(());
+    };
+    match first {
+        Projection::Field(name) => {
+            let Value::Struct { fields, .. } = root else {
+                return Err(RuntimeError {
+                    message: "field assignment target is not a struct".into(),
+                    span,
+                });
+            };
+            let (_, field) = fields
+                .iter_mut()
+                .find(|(field, _)| field == name)
+                .ok_or_else(|| RuntimeError {
+                    message: format!("struct has no field `{name}`"),
+                    span,
+                })?;
+            assign_projected(field, rest, replacement, span)
+        }
+        Projection::Index(index) => {
+            let Value::List(items) = root else {
+                return Err(RuntimeError {
+                    message: "indexed assignment target is not a list or array".into(),
+                    span,
+                });
+            };
+            let item = items.get_mut(*index).ok_or_else(|| RuntimeError {
+                message: "list index out of bounds".into(),
+                span,
+            })?;
+            assign_projected(item, rest, replacement, span)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
     pub fuel: u64,
@@ -132,6 +178,17 @@ struct Frame {
     params: Vec<Value>,
     id: u64,
     return_destination: Option<u32>,
+}
+#[derive(Debug)]
+enum StorageRoot {
+    FrameLocal { frame_id: u64, local: u32 },
+    FrameParameter { frame_id: u64, parameter: u32 },
+    Global(u32),
+}
+#[derive(Debug)]
+enum Projection {
+    Field(String),
+    Index(usize),
 }
 pub struct Vm<'m> {
     module: &'m Module,
@@ -290,6 +347,51 @@ impl<'m> Vm<'m> {
                     let reference = self.read(&reference, &frames[frame_index], span)?;
                     let value = self.read(&value, &frames[frame_index], span)?;
                     self.write_reference(reference, value, &mut frames, span)?;
+                }
+                Instruction::StorePlace { place, value } => {
+                    let value = self.read(&value, &frames[frame_index], span)?;
+                    let (root, projections) =
+                        self.resolve_storage_place(&place, &frames[frame_index], &frames, span)?;
+                    match root {
+                        StorageRoot::Global(global) => {
+                            if global as usize >= self.globals.len() {
+                                return Err(self.error("global index out of range", span));
+                            }
+                            let slot = &mut self.globals[global as usize];
+                            assign_projected(slot, &projections, value, span)?;
+                        }
+                        StorageRoot::FrameLocal { frame_id, local } => {
+                            let owner = frames
+                                .iter_mut()
+                                .find(|frame| frame.id == frame_id)
+                                .ok_or_else(|| {
+                                    self.error("assignment reference outlived its frame", span)
+                                })?;
+                            let slot = owner.locals.get_mut(local as usize).ok_or_else(|| {
+                                self.error("assignment local index is invalid", span)
+                            })?;
+                            let root = slot.as_mut().ok_or_else(|| {
+                                self.error("assignment target is uninitialized", span)
+                            })?;
+                            assign_projected(root, &projections, value, span)?;
+                        }
+                        StorageRoot::FrameParameter {
+                            frame_id,
+                            parameter,
+                        } => {
+                            let owner = frames
+                                .iter_mut()
+                                .find(|frame| frame.id == frame_id)
+                                .ok_or_else(|| {
+                                    self.error("assignment reference outlived its frame", span)
+                                })?;
+                            let root =
+                                owner.params.get_mut(parameter as usize).ok_or_else(|| {
+                                    self.error("assignment parameter index is invalid", span)
+                                })?;
+                            assign_projected(root, &projections, value, span)?;
+                        }
+                    }
                 }
                 Instruction::Binary {
                     destination,
@@ -778,6 +880,72 @@ impl<'m> Vm<'m> {
                 Ok(())
             }
         }
+    }
+    fn resolve_storage_place(
+        &self,
+        place: &StoragePlace,
+        current: &Frame,
+        frames: &[Frame],
+        span: Option<Span>,
+    ) -> Result<(StorageRoot, Vec<Projection>), RuntimeError> {
+        fn walk(
+            vm: &Vm<'_>,
+            place: &StoragePlace,
+            current: &Frame,
+            frames: &[Frame],
+            projections: &mut Vec<Projection>,
+            span: Option<Span>,
+        ) -> Result<StorageRoot, RuntimeError> {
+            match place {
+                StoragePlace::Local(local) => Ok(StorageRoot::FrameLocal {
+                    frame_id: current.id,
+                    local: *local,
+                }),
+                StoragePlace::Parameter(parameter) => Ok(StorageRoot::FrameParameter {
+                    frame_id: current.id,
+                    parameter: *parameter,
+                }),
+                StoragePlace::Global(global) => Ok(StorageRoot::Global(*global)),
+                StoragePlace::Deref(reference) => {
+                    let value = vm.read(reference, current, span)?;
+                    let Value::Reference { frame_id, place } = value else {
+                        return Err(vm.error("assignment target is not a reference", span));
+                    };
+                    if !frames.iter().any(|frame| frame.id == frame_id) {
+                        return Err(vm.error("assignment reference outlived its call frame", span));
+                    }
+                    Ok(match place {
+                        Place::Local(local) => StorageRoot::FrameLocal { frame_id, local },
+                        Place::Parameter(parameter) => StorageRoot::FrameParameter {
+                            frame_id,
+                            parameter,
+                        },
+                    })
+                }
+                StoragePlace::Field { base, name } => {
+                    let root = walk(vm, base, current, frames, projections, span)?;
+                    projections.push(Projection::Field(name.clone()));
+                    Ok(root)
+                }
+                StoragePlace::Index { base, index } => {
+                    let root = walk(vm, base, current, frames, projections, span)?;
+                    let index = vm.read(index, current, span)?;
+                    let Value::Integer(index) = index else {
+                        return Err(
+                            vm.error("list or array assignment index must be Integer", span)
+                        );
+                    };
+                    let index = usize::try_from(index)
+                        .map_err(|_| vm.error("list index is negative or too large", span))?;
+                    projections.push(Projection::Index(index));
+                    Ok(root)
+                }
+            }
+        }
+
+        let mut projections = Vec::new();
+        let root = walk(self, place, current, frames, &mut projections, span)?;
+        Ok((root, projections))
     }
     fn local_integer(
         &self,

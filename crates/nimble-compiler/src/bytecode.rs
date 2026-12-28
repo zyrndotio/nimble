@@ -50,6 +50,21 @@ pub enum Place {
     Parameter(u32),
 }
 #[derive(Debug, Clone, PartialEq)]
+pub enum StoragePlace {
+    Local(u32),
+    Parameter(u32),
+    Global(u32),
+    Deref(Operand),
+    Field {
+        base: Box<StoragePlace>,
+        name: String,
+    },
+    Index {
+        base: Box<StoragePlace>,
+        index: Operand,
+    },
+}
+#[derive(Debug, Clone, PartialEq)]
 pub enum Instruction {
     LoadConstant {
         destination: u32,
@@ -73,6 +88,10 @@ pub enum Instruction {
     },
     StoreThrough {
         reference: Operand,
+        value: Operand,
+    },
+    StorePlace {
+        place: StoragePlace,
         value: Operand,
     },
     Binary {
@@ -282,6 +301,24 @@ impl Builder {
             IrOperand::Global(n) => Operand::Global(globals.get(n).copied().unwrap_or(u32::MAX)),
         }
     }
+    fn storage_place(&mut self, place: &ir::Place, globals: &HashMap<String, u32>) -> StoragePlace {
+        match place {
+            ir::Place::Local(local) => StoragePlace::Local(local.0),
+            ir::Place::Parameter(parameter) => StoragePlace::Parameter(*parameter),
+            ir::Place::Global(name) => {
+                StoragePlace::Global(globals.get(name).copied().unwrap_or(u32::MAX))
+            }
+            ir::Place::Deref(reference) => StoragePlace::Deref(self.operand(reference, globals)),
+            ir::Place::Field { base, name } => StoragePlace::Field {
+                base: Box::new(self.storage_place(base, globals)),
+                name: name.clone(),
+            },
+            ir::Place::Index { base, index } => StoragePlace::Index {
+                base: Box::new(self.storage_place(base, globals)),
+                index: self.operand(index, globals),
+            },
+        }
+    }
     fn function(
         &mut self,
         f: &ir::Function,
@@ -340,6 +377,10 @@ impl Builder {
                             value: get(value, self),
                         }
                     }
+                    InstructionKind::StorePlace { place, value } => Instruction::StorePlace {
+                        place: self.storage_place(place, globals),
+                        value: get(value, self),
+                    },
                     InstructionKind::Binary { op, left, right } => Instruction::Binary {
                         destination: required_dst(dst, i.span)?,
                         op: *op,
@@ -688,6 +729,12 @@ pub fn validate(module: &Module) -> Vec<Diagnostic> {
                 Instruction::StoreThrough { reference, value } => {
                     bad_operand(reference, &mut errors);
                     bad_operand(value, &mut errors);
+                }
+                Instruction::StorePlace { place, value } => {
+                    bad_operand(value, &mut errors);
+                    for operand in storage_place_operands(place) {
+                        bad_operand(operand, &mut errors);
+                    }
                 }
                 Instruction::Binary {
                     destination,
@@ -1078,7 +1125,26 @@ fn verify_function(
                 errors,
             );
         }
+        if let Instruction::StorePlace { place, .. } = &located.instruction {
+            if let Some(local) = storage_place_local_root(place) {
+                if !assigned.contains(&local) {
+                    errors.push(Diagnostic::typing(
+                        format!("local {local} may be read before initialization"),
+                        located.span,
+                    ));
+                }
+            }
+        }
         match &located.instruction {
+            Instruction::BorrowPlace {
+                place: Place::Local(local),
+                ..
+            } if !assigned.contains(local) => {
+                errors.push(Diagnostic::typing(
+                    format!("local {local} may be borrowed before initialization"),
+                    located.span,
+                ));
+            }
             Instruction::ReadLocal { local, .. } => {
                 if !assigned.contains(local) {
                     errors.push(Diagnostic::typing(
@@ -1363,6 +1429,18 @@ fn verify_operation_types(
                 }
             }
         }
+        Instruction::StorePlace { place, value } => {
+            let place_ty = storage_place_type(place, function, module, located.span, errors);
+            let value_ty = ty_of(value, errors);
+            if let Some((expected, mutable)) = place_ty {
+                if !mutable {
+                    invalid("assignment target is not mutable", errors);
+                }
+                if value_ty.as_ref().is_some_and(|actual| actual != &expected) {
+                    invalid("assignment value type does not match storage place", errors);
+                }
+            }
+        }
         Instruction::Field {
             destination: dst,
             object,
@@ -1445,6 +1523,24 @@ fn verify_operation_types(
             place,
             mutable,
         } => {
+            match place {
+                Place::Local(index)
+                    if *mutable
+                        && function
+                            .locals
+                            .get(*index as usize)
+                            .is_some_and(|local| !local.mutable) =>
+                {
+                    invalid("mutable borrow refers to an immutable local", errors);
+                }
+                Place::Parameter(_) if *mutable => {
+                    invalid(
+                        "mutable borrow of a parameter place is not supported",
+                        errors,
+                    );
+                }
+                _ => {}
+            }
             let place_ty = match place {
                 Place::Local(index) => function
                     .locals
@@ -1583,6 +1679,118 @@ fn verify_operation_types(
     }
 }
 
+fn storage_place_type(
+    place: &StoragePlace,
+    function: &Function,
+    module: &Module,
+    span: Span,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<(Ty, bool)> {
+    match place {
+        StoragePlace::Local(local) => function
+            .locals
+            .get(*local as usize)
+            .map(|local| (local.ty.clone(), local.mutable))
+            .or_else(|| {
+                errors.push(Diagnostic::typing(
+                    "assignment local index is out of range",
+                    span,
+                ));
+                None
+            }),
+        StoragePlace::Parameter(parameter) => function
+            .params
+            .get(*parameter as usize)
+            .map(|param| (param.ty.clone(), false))
+            .or_else(|| {
+                errors.push(Diagnostic::typing(
+                    "assignment parameter index is out of range",
+                    span,
+                ));
+                None
+            }),
+        StoragePlace::Global(global) => module
+            .globals
+            .get(*global as usize)
+            .map(|global| (global.ty.clone(), global.mutable))
+            .or_else(|| {
+                errors.push(Diagnostic::typing(
+                    "assignment global index is out of range",
+                    span,
+                ));
+                None
+            }),
+        StoragePlace::Deref(reference) => {
+            match operand_ty(reference, module, Some(function), span, errors) {
+                Some(Ty::Ref { mutable, inner }) => Some((*inner, mutable)),
+                Some(_) => {
+                    errors.push(Diagnostic::typing(
+                        "assignment dereference must be a reference",
+                        span,
+                    ));
+                    None
+                }
+                None => None,
+            }
+        }
+        StoragePlace::Field { base, name } => {
+            let (base_ty, mutable) = storage_place_type(base, function, module, span, errors)?;
+            let Ty::Named(type_id, arguments) = base_ty else {
+                errors.push(Diagnostic::typing(
+                    "field assignment requires a struct",
+                    span,
+                ));
+                return None;
+            };
+            let decl = module.types.iter().find(|decl| decl.id == type_id)?;
+            let crate::semantic::TypeShapeInfo::Struct(fields) = &decl.shape else {
+                errors.push(Diagnostic::typing(
+                    "field assignment requires a struct",
+                    span,
+                ));
+                return None;
+            };
+            let Some((_, field_ty)) = fields.iter().find(|(field, _)| field == name) else {
+                errors.push(Diagnostic::typing(
+                    format!("unknown struct field `{name}`"),
+                    span,
+                ));
+                return None;
+            };
+            Some((
+                specialize_type(field_ty, &decl.generics, &arguments),
+                mutable,
+            ))
+        }
+        StoragePlace::Index { base, index } => {
+            let (base_ty, mutable) = storage_place_type(base, function, module, span, errors)?;
+            if operand_ty(index, module, Some(function), span, errors) != Some(Ty::Integer) {
+                errors.push(Diagnostic::typing(
+                    "assignment index must have type Integer",
+                    span,
+                ));
+            }
+            match base_ty {
+                Ty::List(element) | Ty::Array(element, _) => Some((*element, mutable)),
+                Ty::Map(_, _) => {
+                    errors.push(Diagnostic::typing(
+                        "map index assignment is not supported",
+                        span,
+                    ));
+                    None
+                }
+                _ => {
+                    errors.push(Diagnostic::typing(
+                        "indexed assignment requires a list or array",
+                        span,
+                    ));
+                    None
+                }
+            }
+        }
+    }
+}
+
 fn specialize_type(ty: &Ty, names: &[String], arguments: &[Ty]) -> Ty {
     match ty {
         Ty::Param(name) => names
@@ -1644,6 +1852,11 @@ fn instruction_operands(i: &Instruction) -> Vec<&Operand> {
         Instruction::MakeMap { entries, .. } => entries.iter().flat_map(|(k, v)| [k, v]).collect(),
         Instruction::Index { object, index, .. } => vec![object, index],
         Instruction::StoreThrough { reference, value } => vec![reference, value],
+        Instruction::StorePlace { place, value } => {
+            let mut operands = storage_place_operands(place);
+            operands.push(value);
+            operands
+        }
         Instruction::ConstructVariant { args, .. } => args.iter().collect(),
         Instruction::MakeRange { start, end, .. } => vec![start, end],
         Instruction::IterHasNext { iterable, .. } | Instruction::IterCurrent { iterable, .. } => {
@@ -1652,6 +1865,28 @@ fn instruction_operands(i: &Instruction) -> Vec<&Operand> {
         Instruction::JumpIf { condition, .. } => vec![condition],
         Instruction::Return(Some(value)) => vec![value],
         _ => vec![],
+    }
+}
+
+fn storage_place_operands(place: &StoragePlace) -> Vec<&Operand> {
+    match place {
+        StoragePlace::Deref(reference) => vec![reference],
+        StoragePlace::Field { base, .. } => storage_place_operands(base),
+        StoragePlace::Index { base, index } => {
+            let mut operands = storage_place_operands(base);
+            operands.push(index);
+            operands
+        }
+        StoragePlace::Local(_) | StoragePlace::Parameter(_) | StoragePlace::Global(_) => vec![],
+    }
+}
+fn storage_place_local_root(place: &StoragePlace) -> Option<u32> {
+    match place {
+        StoragePlace::Local(local) => Some(*local),
+        StoragePlace::Field { base, .. } | StoragePlace::Index { base, .. } => {
+            storage_place_local_root(base)
+        }
+        _ => None,
     }
 }
 

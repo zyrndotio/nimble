@@ -44,11 +44,21 @@ Assigning the moved field restores that field; assigning the whole mutable
 local restores the complete aggregate. Nested named struct fields are
 supported. Enum values remain whole-value moves because the active variant
 payload is not represented in the ownership state. Dynamic collection/array
-indices also remain whole-value moves because an index expression is not a
-stable element identity. Moving a non-Copy value through a reference is
-rejected. The ownership pass accepts field reinitialization, but the current
-IR lowering still rejects field/index assignment, so such a program can pass
-`check` but cannot yet be lowered for execution.
+indices also remain whole-value ownership places because an index expression
+is not a stable element identity. Moving a non-Copy value through a reference
+is rejected.
+
+Mutable struct-field stores and list/array element stores are lowered through
+typed IR `StorePlace` operations. A place has a local, parameter, global, or
+mutable-reference root and explicit field/index projections. IR validation
+checks root mutability, struct fields, integer index type, collection element
+type, and stored value type. Bytecode preserves the projection structure and
+verifies its operands and roots before execution. The VM updates the selected
+slot and returns a source-located runtime error if an index is negative or
+outside the current list/array. Nested struct fields and field/index
+combinations work where their root is a supported mutable place. Map index
+assignment remains rejected: Nimble has not specified whether the syntax
+inserts a missing key or replaces an existing one, so the VM does not guess.
 
 ```nimble
 type Person { name: Text, age: Integer }
@@ -58,12 +68,29 @@ fn main() {
     let name = person.name
     console.write(person.age)  # valid: the age field is unaffected
     person.name = "Bea"       # valid: reinitializes the moved field
+    person.age = 13           # valid: writes another mutable field
     console.write(person.name)
 }
 ```
 
 Using `person` as a whole value between the move and reinitialization is an
 error. So is a second read of `person.name` before it is restored.
+
+Lists and arrays support replacement of an existing element through a mutable
+place:
+
+```nimble
+fn main() {
+    var values: List<Integer> = [2, 3]
+    values[1] = 5
+    console.write(values[1])
+}
+```
+
+The index must be an `Integer`; the value must match the element type. A
+negative or out-of-range index is a runtime error with the assignment's source
+location. Map index assignment is currently rejected because the language has
+not defined insertion versus replacement behavior.
 
 ## Borrowing and lifetimes
 
@@ -169,6 +196,13 @@ locals are introduced later, they must use a distinct `Uninitialized` state
 and be accepted only when every reaching path initializes the value before
 read. Moved values must not count as initialized.
 
+Projected assignment does not introduce uninitialized declarations. Writing a
+field or collection element first requires the containing local to be
+initialized. A moved field can be restored directly without invalidating
+unrelated fields; until it is restored, using the whole aggregate is still
+rejected. For dynamic indices, ownership remains collection-wide because the
+checker cannot prove a stable element identity across mutation.
+
 ## Cleanup and destruction
 
 Nimble does not currently specify deterministic destruction, user-defined
@@ -202,8 +236,11 @@ active borrow when available, explain the conflict, and suggest a repair.
 Current deliberate restrictions are:
 
 - enum payloads and dynamic collection/array elements are not partially moved;
-- field/index assignment is not yet supported by IR lowering, despite field
-  reinitialization being checked by the ownership pass;
+- map index assignment is rejected until insertion/replacement semantics are
+  specified;
+- projected stores require an initialized mutable local/global or a valid
+  mutable reference; direct parameter assignment is not supported;
+- list/array bounds are checked at runtime because an index may be dynamic;
 - last-use precision applies to local reference loans, while storing a
   reference beyond the referent's lexical scope remains rejected;
 - references cannot be stored in aggregates, collections, or globals;
