@@ -1,7 +1,7 @@
 # Phase 2 semantics
 
-`nimble check` parses a file, resolves every name and type checks it.
-It does not yet check ownership, moves or borrow aliasing, and nothing is run.
+`nimble check` parses a file, resolves every name and type checks it, then runs
+the Phase 5 ownership and borrowing analysis. Nothing is run by `check`.
 
 ## Types
 

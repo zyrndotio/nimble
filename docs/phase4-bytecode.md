@@ -65,10 +65,10 @@ current struct, enum, list/map, indexing, and reference subset.
 ## Limitations and later phases
 
 There is no binary bytecode serialization, external bytecode loader, optimizer,
-garbage collector, ownership/borrow checker, relationship runtime, reactive
-dependency tracking, async execution, or native backend. Runtime map storage is
+garbage collector, relationship runtime, reactive dependency tracking, async
+execution, or native backend. Static ownership checks are described in
+`phase5-ownership.md`; the VM itself does not enforce borrow rules. Runtime map storage is
 a deterministic linear list of key/value pairs rather than a hash table.
 Iterator lowering currently covers the checked range/list subset. These
-constraints are explicit; unsupported IR is not skipped. Phase 5 owns
-ownership/borrowing enforcement and Phase 6 owns the Relationship-Oriented
-Programming runtime.
+constraints are explicit; unsupported IR is not skipped. Phase 6 owns the
+Relationship-Oriented Programming runtime.

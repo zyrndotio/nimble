@@ -65,20 +65,12 @@ const STACK_BYTES: usize = 32 * 1024 * 1024;
 
 /// Returns every semantic error in source order; empty means the program is valid.
 pub fn analyze(program: &Program) -> Vec<Diagnostic> {
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .stack_size(STACK_BYTES)
-            .spawn_scoped(scope, || run(program));
-        match worker.expect("cannot start the analysis thread").join() {
-            Ok(errors) => errors,
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-    })
+    analyze_with_info(program).0
 }
 
 /// Runs the same checker as [`analyze`] and returns its resolved semantic snapshot.
 pub fn analyze_with_info(program: &Program) -> (Vec<Diagnostic>, AnalysisInfo) {
-    std::thread::scope(|scope| {
+    let (mut errors, info) = std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .stack_size(STACK_BYTES)
             .spawn_scoped(scope, || {
@@ -174,14 +166,21 @@ pub fn analyze_with_info(program: &Program) -> (Vec<Diagnostic>, AnalysisInfo) {
             Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
         }
-    })
-}
-
-fn run(program: &Program) -> Vec<Diagnostic> {
-    let mut errors = Vec::new();
-    let mut env = collect::collect(program, &mut errors);
-    check::check_program(program, &mut env, &mut errors);
+    });
+    if errors.is_empty() {
+        let ownership_errors = std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || crate::ownership::analyze(program, &info))
+                .expect("cannot start the ownership analysis thread");
+            match worker.join() {
+                Ok(found) => found,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        });
+        errors.extend(ownership_errors);
+    }
     errors.sort_by_key(|e| e.span.start);
     errors.truncate(MAX_ERRORS);
-    errors
+    (errors, info)
 }

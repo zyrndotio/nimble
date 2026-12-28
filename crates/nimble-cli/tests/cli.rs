@@ -104,3 +104,20 @@ fn vm_runs_examples_for_calls_and_control_flow() {
         assert_eq!(stdout, expected, "{file}");
     }
 }
+
+#[test]
+fn ownership_examples_check_and_execute_with_move_diagnostics() {
+    let (code, stdout, stderr) = nimble(&["check", "ownership.nimble"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("ok: ownership.nimble"));
+
+    let (code, stdout, stderr) = nimble(&["run", "ownership.nimble"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "NimbleNimble22");
+
+    let (code, stdout, stderr) = nimble(&["check", "ownership-invalid-move.nimble"]);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("use of moved value"), "{stderr}");
+    assert!(stderr.contains("value was moved here"), "{stderr}");
+}
