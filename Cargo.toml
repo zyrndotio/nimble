@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/nimble-compiler", "crates/nimble-cli"]
+resolver = "2"

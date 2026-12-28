@@ -1,0 +1,11 @@
+[package]
+name = "nimble-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "nimble"
+path = "src/main.rs"
+
+[dependencies]
+nimble-compiler = { path = "../nimble-compiler" }
