@@ -1,0 +1,887 @@
+//! Safe, fuel-limited first Nimble bytecode virtual machine.
+use crate::{
+    bytecode::{self, Builtin, Constant, Function, Instruction, Module, Operand, Place},
+    diagnostic::Span,
+    ir::BinOp,
+};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Unit,
+    Boolean(bool),
+    Integer(i64),
+    Float(f64),
+    Character(char),
+    Text(String),
+    Struct {
+        type_id: usize,
+        fields: Vec<(String, Value)>,
+    },
+    Enum {
+        type_id: usize,
+        variant: u32,
+        payload: Vec<Value>,
+    },
+    List(Vec<Value>),
+    Map(Vec<(Value, Value)>),
+    Range {
+        i64_start: i64,
+        i64_end: i64,
+    },
+    Reference {
+        frame_id: u64,
+        place: Place,
+    },
+}
+impl Value {
+    fn type_name(&self) -> &'static str {
+        match self {
+            Self::Unit => "Unit",
+            Self::Boolean(_) => "Boolean",
+            Self::Integer(_) => "Integer",
+            Self::Float(_) => "Float",
+            Self::Character(_) => "Character",
+            Self::Text(_) => "Text",
+            Self::Struct { .. } => "struct",
+            Self::Enum { .. } => "enum",
+            Self::List(_) => "list",
+            Self::Map(_) => "map",
+            Self::Range { .. } => "range",
+            Self::Reference { .. } => "reference",
+        }
+    }
+    fn display(&self) -> String {
+        match self {
+            Self::Unit => "()".into(),
+            Self::Boolean(v) => v.to_string(),
+            Self::Integer(v) => v.to_string(),
+            Self::Float(v) => v.to_string(),
+            Self::Character(v) => v.to_string(),
+            Self::Text(v) => v.clone(),
+            Self::Struct { type_id, fields } => format!(
+                "struct#{type_id} {{ {} }}",
+                fields
+                    .iter()
+                    .map(|(n, v)| format!("{n}: {}", v.display()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::Enum {
+                type_id,
+                variant,
+                payload,
+            } => format!(
+                "enum#{type_id}::{variant}({})",
+                payload
+                    .iter()
+                    .map(Value::display)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::List(values) => format!(
+                "[{}]",
+                values
+                    .iter()
+                    .map(Value::display)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::Map(entries) => format!(
+                "{{{}}}",
+                entries
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k.display(), v.display()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::Range { i64_start, i64_end } => format!("{i64_start}..{i64_end}"),
+            Self::Reference { .. } => "<reference>".into(),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    pub fuel: u64,
+    pub max_call_depth: usize,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            fuel: 1_000_000,
+            max_call_depth: 1024,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeError {
+    pub message: String,
+    pub span: Option<Span>,
+}
+impl std::fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "runtime error: {}", self.message)
+    }
+}
+impl std::error::Error for RuntimeError {}
+struct Frame {
+    function: u32,
+    pc: usize,
+    registers: Vec<Option<Value>>,
+    locals: Vec<Option<Value>>,
+    params: Vec<Value>,
+    id: u64,
+    return_destination: Option<u32>,
+}
+pub struct Vm<'m> {
+    module: &'m Module,
+    config: Config,
+    fuel: u64,
+    globals: Vec<Value>,
+    output: String,
+    function_indices: HashMap<u32, usize>,
+    next_frame_id: u64,
+}
+impl<'m> Vm<'m> {
+    pub fn new(module: &'m Module, config: Config) -> Result<Self, RuntimeError> {
+        let errors = bytecode::validate(module);
+        if let Some(error) = errors.first() {
+            return Err(RuntimeError {
+                message: format!("invalid bytecode: {}", error.message),
+                span: Some(error.span),
+            });
+        }
+        let function_indices = module
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.id, i))
+            .collect();
+        let mut vm = Self {
+            module,
+            config,
+            fuel: config.fuel,
+            globals: vec![Value::Unit; module.globals.len()],
+            output: String::new(),
+            function_indices,
+            next_frame_id: 1,
+        };
+        vm.initialize_globals()?;
+        Ok(vm)
+    }
+    pub fn output(&self) -> &str {
+        &self.output
+    }
+    pub fn run_main(&mut self) -> Result<Value, RuntimeError> {
+        let Some(function) = self.module.functions.iter().find(|f| f.name == "main") else {
+            return Err(RuntimeError {
+                message: "module has no `main` function".into(),
+                span: None,
+            });
+        };
+        if !function.params.is_empty() {
+            return Err(RuntimeError {
+                message: "`main` must not take parameters".into(),
+                span: Some(function.span),
+            });
+        }
+        self.execute(function.id, vec![])
+    }
+    fn initialize_globals(&mut self) -> Result<(), RuntimeError> {
+        let mut ready = vec![false; self.globals.len()];
+        for _ in 0..=self.globals.len() {
+            let mut progress = false;
+            for (i, g) in self.module.globals.iter().enumerate() {
+                if ready[i] {
+                    continue;
+                }
+                if let Some(Operand::Constant(c)) = &g.initializer {
+                    self.globals[i] = self.constant(*c, g.span)?;
+                    ready[i] = true;
+                    progress = true;
+                } else if let Some(Operand::Global(id)) = &g.initializer {
+                    if ready.get(*id as usize).copied().unwrap_or(false) {
+                        self.globals[i] = self.globals[*id as usize].clone();
+                        ready[i] = true;
+                        progress = true;
+                    }
+                } else if g.initializer.is_none() {
+                    ready[i] = true;
+                    progress = true;
+                }
+            }
+            if ready.iter().all(|x| *x) {
+                return Ok(());
+            }
+            if !progress {
+                break;
+            }
+        }
+        Err(RuntimeError {
+            message: "global initializers contain an invalid reference or cycle".into(),
+            span: self.module.globals.iter().find(|_| true).map(|g| g.span),
+        })
+    }
+    fn execute(&mut self, function_id: u32, args: Vec<Value>) -> Result<Value, RuntimeError> {
+        let function = self.function(function_id, None)?.clone();
+        let mut frames = vec![self.new_frame(&function, args, None, None)?];
+        loop {
+            if frames.len() > self.config.max_call_depth {
+                return Err(self.error("call depth limit exceeded", self.current_span(&frames)));
+            }
+            if self.fuel == 0 {
+                return Err(self.error("execution fuel exhausted", self.current_span(&frames)));
+            }
+            self.fuel -= 1;
+            let frame_index = frames.len() - 1;
+            let (fid, pc) = {
+                let frame = &frames[frame_index];
+                (frame.function, frame.pc)
+            };
+            let function = self.function(fid, None)?.clone();
+            let located = function.code.get(pc).cloned().ok_or_else(|| {
+                self.error(
+                    "instruction pointer is outside the function",
+                    Some(function.span),
+                )
+            })?;
+            frames[frame_index].pc += 1;
+            let ins = located.instruction;
+            let span = Some(located.span);
+            match ins {
+                Instruction::LoadConstant {
+                    destination,
+                    constant,
+                } => {
+                    let value = self.constant(constant, located.span)?;
+                    self.set_register(&mut frames[frame_index], destination, value, span)?;
+                }
+                Instruction::Move {
+                    destination,
+                    source,
+                } => {
+                    let value = self.read(&source, &frames[frame_index], span)?;
+                    self.set_register(&mut frames[frame_index], destination, value, span)?;
+                }
+                Instruction::ReadLocal { destination, local } => {
+                    let value = frames[frame_index]
+                        .locals
+                        .get(local as usize)
+                        .and_then(Clone::clone)
+                        .ok_or_else(|| self.error("read of uninitialized local", span))?;
+                    self.set_register(&mut frames[frame_index], destination, value, span)?;
+                }
+                Instruction::WriteLocal { local, value } => {
+                    let value = self.read(&value, &frames[frame_index], span)?;
+                    let slot = frames[frame_index]
+                        .locals
+                        .get_mut(local as usize)
+                        .ok_or_else(|| self.error("local index out of range", span))?;
+                    *slot = Some(value);
+                }
+                Instruction::WriteGlobal { global, value } => {
+                    let value = self.read(&value, &frames[frame_index], span)?;
+                    if global as usize >= self.globals.len() {
+                        return Err(self.error("global index out of range", span));
+                    }
+                    self.globals[global as usize] = value;
+                }
+                Instruction::StoreThrough { reference, value } => {
+                    let reference = self.read(&reference, &frames[frame_index], span)?;
+                    let value = self.read(&value, &frames[frame_index], span)?;
+                    self.write_reference(reference, value, &mut frames, span)?;
+                }
+                Instruction::Binary {
+                    destination,
+                    op,
+                    left,
+                    right,
+                } => {
+                    let l = self.read(&left, &frames[frame_index], span)?;
+                    let r = self.read(&right, &frames[frame_index], span)?;
+                    let value = binary(op, l, r, span)?;
+                    self.set_register(&mut frames[frame_index], destination, value, span)?;
+                }
+                Instruction::Not { destination, value } => {
+                    let Value::Boolean(value) = self.read(&value, &frames[frame_index], span)?
+                    else {
+                        return Err(self.error("logical not expected Boolean", span));
+                    };
+                    self.set_register(
+                        &mut frames[frame_index],
+                        destination,
+                        Value::Boolean(!value),
+                        span,
+                    )?;
+                }
+                Instruction::Negate { destination, value } => {
+                    let value = self.read(&value, &frames[frame_index], span)?;
+                    let result = match value {
+                        Value::Integer(n) => Value::Integer(
+                            n.checked_neg()
+                                .ok_or_else(|| self.error("integer negation overflow", span))?,
+                        ),
+                        Value::Float(n) => Value::Float(-n),
+                        other => {
+                            return Err(
+                                self.error(format!("cannot negate {}", other.type_name()), span)
+                            )
+                        }
+                    };
+                    self.set_register(&mut frames[frame_index], destination, result, span)?;
+                }
+                Instruction::Call {
+                    destination,
+                    function,
+                    args,
+                } => {
+                    let args = args
+                        .iter()
+                        .map(|a| self.read(a, &frames[frame_index], span))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let callee = self.function(function, span)?.clone();
+                    if frames.len() >= self.config.max_call_depth {
+                        return Err(self.error("call depth limit exceeded", span));
+                    }
+                    let frame = self.new_frame(
+                        &callee,
+                        args,
+                        Some(destination),
+                        Some(frames[frame_index].id),
+                    )?;
+                    frames.push(frame);
+                }
+                Instruction::CallBuiltin {
+                    destination,
+                    builtin,
+                    args,
+                } => {
+                    let values = args
+                        .iter()
+                        .map(|a| self.read(a, &frames[frame_index], span))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let result = match builtin {
+                        Builtin::ConsoleWrite => {
+                            if values.len() != 1 {
+                                return Err(self.error("console.write expects one argument", span));
+                            }
+                            self.output.push_str(&values[0].display());
+                            Value::Unit
+                        }
+                    };
+                    self.set_register(&mut frames[frame_index], destination, result, span)?;
+                }
+                Instruction::Construct {
+                    destination,
+                    type_id,
+                    fields,
+                } => {
+                    let fields = fields
+                        .iter()
+                        .map(|(n, o)| Ok((n.clone(), self.read(o, &frames[frame_index], span)?)))
+                        .collect::<Result<Vec<_>, RuntimeError>>()?;
+                    self.set_register(
+                        &mut frames[frame_index],
+                        destination,
+                        Value::Struct { type_id, fields },
+                        span,
+                    )?;
+                }
+                Instruction::Field {
+                    destination,
+                    object,
+                    name,
+                } => {
+                    let mut object = self.read(&object, &frames[frame_index], span)?;
+                    while let Value::Reference { .. } = object {
+                        object = self.read_reference(object, &frames, span)?;
+                    }
+                    let Value::Struct { fields, .. } = object else {
+                        return Err(self.error("field access expected a struct", span));
+                    };
+                    let value = fields
+                        .into_iter()
+                        .find(|(n, _)| n == &name)
+                        .map(|(_, v)| v)
+                        .ok_or_else(|| {
+                            self.error(format!("missing struct field `{name}`"), span)
+                        })?;
+                    self.set_register(&mut frames[frame_index], destination, value, span)?;
+                }
+                Instruction::MakeList {
+                    destination,
+                    elements,
+                } => {
+                    let values = elements
+                        .iter()
+                        .map(|e| self.read(e, &frames[frame_index], span))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.set_register(
+                        &mut frames[frame_index],
+                        destination,
+                        Value::List(values),
+                        span,
+                    )?;
+                }
+                Instruction::MakeMap {
+                    destination,
+                    entries,
+                } => {
+                    let values = entries
+                        .iter()
+                        .map(|(k, v)| {
+                            Ok((
+                                self.read(k, &frames[frame_index], span)?,
+                                self.read(v, &frames[frame_index], span)?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, RuntimeError>>()?;
+                    self.set_register(
+                        &mut frames[frame_index],
+                        destination,
+                        Value::Map(values),
+                        span,
+                    )?;
+                }
+                Instruction::Index {
+                    destination,
+                    object,
+                    index,
+                } => {
+                    let object = self.read(&object, &frames[frame_index], span)?;
+                    let index = self.read(&index, &frames[frame_index], span)?;
+                    let value = match object {
+                        Value::List(items) => {
+                            let Value::Integer(i) = index else {
+                                return Err(self.error("list index must be Integer", span));
+                            };
+                            if i < 0 {
+                                return Err(self.error("list index is negative", span));
+                            }
+                            items
+                                .get(i as usize)
+                                .cloned()
+                                .ok_or_else(|| self.error("list index out of bounds", span))?
+                        }
+                        Value::Map(entries) => entries
+                            .into_iter()
+                            .find(|(k, _)| *k == index)
+                            .map(|(_, v)| v)
+                            .ok_or_else(|| self.error("map key not found", span))?,
+                        _ => return Err(self.error("indexing expected a list or map", span)),
+                    };
+                    self.set_register(&mut frames[frame_index], destination, value, span)?;
+                }
+                Instruction::BorrowPlace {
+                    destination, place, ..
+                } => {
+                    let value = Value::Reference {
+                        frame_id: frames[frame_index].id,
+                        place,
+                    };
+                    self.set_register(&mut frames[frame_index], destination, value, span)?;
+                }
+                Instruction::Deref {
+                    destination,
+                    reference,
+                } => {
+                    let reference = self.read(&reference, &frames[frame_index], span)?;
+                    let value = self.read_reference(reference, &frames, span)?;
+                    self.set_register(&mut frames[frame_index], destination, value, span)?;
+                }
+                Instruction::ConstructVariant {
+                    destination,
+                    type_id,
+                    variant,
+                    args,
+                } => {
+                    let payload = args
+                        .iter()
+                        .map(|a| self.read(a, &frames[frame_index], span))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.set_register(
+                        &mut frames[frame_index],
+                        destination,
+                        Value::Enum {
+                            type_id,
+                            variant,
+                            payload,
+                        },
+                        span,
+                    )?;
+                }
+                Instruction::MakeRange {
+                    destination,
+                    start,
+                    end,
+                } => {
+                    let (Value::Integer(start), Value::Integer(end)) = (
+                        self.read(&start, &frames[frame_index], span)?,
+                        self.read(&end, &frames[frame_index], span)?,
+                    ) else {
+                        return Err(self.error("range bounds must be Integer", span));
+                    };
+                    self.set_register(
+                        &mut frames[frame_index],
+                        destination,
+                        Value::Range {
+                            i64_start: start,
+                            i64_end: end,
+                        },
+                        span,
+                    )?;
+                }
+                Instruction::IterHasNext {
+                    destination,
+                    iterable,
+                    cursor,
+                } => {
+                    let iterable = self.read(&iterable, &frames[frame_index], span)?;
+                    let index = self.local_integer(&frames[frame_index], cursor, span)?;
+                    let has = match iterable {
+                        Value::Range { i64_start, i64_end } => {
+                            (i64_start as i128 + index as i128) < i64_end as i128
+                        }
+                        Value::List(v) => index >= 0 && (index as usize) < v.len(),
+                        _ => return Err(self.error("iterator source is not a range or list", span)),
+                    };
+                    self.set_register(
+                        &mut frames[frame_index],
+                        destination,
+                        Value::Boolean(has),
+                        span,
+                    )?;
+                }
+                Instruction::IterCurrent {
+                    destination,
+                    iterable,
+                    cursor,
+                } => {
+                    let iterable = self.read(&iterable, &frames[frame_index], span)?;
+                    let index = self.local_integer(&frames[frame_index], cursor, span)?;
+                    let value = match iterable {
+                        Value::Range { i64_start, .. } => {
+                            let n = i64_start as i128 + index as i128;
+                            i64::try_from(n)
+                                .map(Value::Integer)
+                                .map_err(|_| self.error("range iteration overflow", span))?
+                        }
+                        Value::List(v) => {
+                            if index < 0 {
+                                return Err(self.error("negative iterator position", span));
+                            }
+                            v.get(index as usize).cloned().ok_or_else(|| {
+                                self.error("iterator position out of bounds", span)
+                            })?
+                        }
+                        _ => return Err(self.error("iterator source is not a range or list", span)),
+                    };
+                    self.set_register(&mut frames[frame_index], destination, value, span)?;
+                }
+                Instruction::IterAdvance { cursor } => {
+                    let value = self
+                        .local_integer(&frames[frame_index], cursor, span)?
+                        .checked_add(1)
+                        .ok_or_else(|| self.error("iterator position overflow", span))?;
+                    frames[frame_index].locals[cursor as usize] = Some(Value::Integer(value));
+                }
+                Instruction::Jump { target } => frames[frame_index].pc = target as usize,
+                Instruction::JumpIf {
+                    condition,
+                    then_target,
+                    else_target,
+                } => {
+                    let Value::Boolean(condition) =
+                        self.read(&condition, &frames[frame_index], span)?
+                    else {
+                        return Err(self.error("conditional jump expected Boolean", span));
+                    };
+                    frames[frame_index].pc =
+                        if condition { then_target } else { else_target } as usize;
+                }
+                Instruction::Return(value) => {
+                    let result = if let Some(value) = value {
+                        self.read(&value, &frames[frame_index], span)?
+                    } else {
+                        Value::Unit
+                    };
+                    let frame = frames.pop().expect("active frame exists");
+                    if let Some(parent) = frames.last_mut() {
+                        if let Some(dst) = frame.return_destination {
+                            self.set_register(parent, dst, result, span)?;
+                        } else {
+                            return Err(self.error("callee frame has no return destination", span));
+                        }
+                    } else {
+                        return Ok(result);
+                    }
+                }
+                Instruction::Unreachable => {
+                    return Err(self.error(
+                        "execution reached an unreachable bytecode instruction",
+                        span,
+                    ))
+                }
+            }
+        }
+    }
+    fn function(&self, id: u32, span: Option<Span>) -> Result<&Function, RuntimeError> {
+        self.function_indices
+            .get(&id)
+            .and_then(|i| self.module.functions.get(*i))
+            .ok_or_else(|| self.error(format!("unknown function id {id}"), span))
+    }
+    fn new_frame(
+        &mut self,
+        function: &Function,
+        args: Vec<Value>,
+        return_destination: Option<u32>,
+        _parent: Option<u64>,
+    ) -> Result<Frame, RuntimeError> {
+        if args.len() != function.params.len() {
+            return Err(self.error(
+                format!(
+                    "function `{}` expects {} arguments, received {}",
+                    function.name,
+                    function.params.len(),
+                    args.len()
+                ),
+                Some(function.span),
+            ));
+        }
+        let id = self.next_frame_id;
+        self.next_frame_id = self.next_frame_id.wrapping_add(1);
+        Ok(Frame {
+            function: function.id,
+            pc: function.entry as usize,
+            registers: vec![None; function.register_types.len()],
+            locals: vec![None; function.locals.len()],
+            params: args,
+            id,
+            return_destination,
+        })
+    }
+    fn set_register(
+        &self,
+        frame: &mut Frame,
+        dst: u32,
+        value: Value,
+        span: Option<Span>,
+    ) -> Result<(), RuntimeError> {
+        let slot = frame
+            .registers
+            .get_mut(dst as usize)
+            .ok_or_else(|| self.error("register index out of range", span))?;
+        *slot = Some(value);
+        Ok(())
+    }
+    fn read(
+        &self,
+        operand: &Operand,
+        frame: &Frame,
+        span: Option<Span>,
+    ) -> Result<Value, RuntimeError> {
+        match operand {
+            Operand::Constant(i) => self.constant(*i, span.unwrap_or(Span::new(0, 0))),
+            Operand::Register(i) => frame
+                .registers
+                .get(*i as usize)
+                .and_then(Clone::clone)
+                .ok_or_else(|| self.error(format!("register {i} is uninitialized"), span)),
+            Operand::Local(i) => frame
+                .locals
+                .get(*i as usize)
+                .and_then(Clone::clone)
+                .ok_or_else(|| self.error(format!("local {i} is uninitialized"), span)),
+            Operand::Parameter(i) => frame
+                .params
+                .get(*i as usize)
+                .cloned()
+                .ok_or_else(|| self.error(format!("parameter {i} is missing"), span)),
+            Operand::Global(i) => self
+                .globals
+                .get(*i as usize)
+                .cloned()
+                .ok_or_else(|| self.error(format!("global {i} is missing"), span)),
+        }
+    }
+    fn constant(&self, i: u32, span: Span) -> Result<Value, RuntimeError> {
+        match self
+            .module
+            .constants
+            .get(i as usize)
+            .ok_or_else(|| self.error(format!("constant {i} is missing"), Some(span)))?
+        {
+            Constant::Unit => Ok(Value::Unit),
+            Constant::Boolean(v) => Ok(Value::Boolean(*v)),
+            Constant::Integer(v) => Ok(Value::Integer(*v)),
+            Constant::Float(v) => Ok(Value::Float(*v)),
+            Constant::Character(v) => Ok(Value::Character(*v)),
+            Constant::Text(v) => Ok(Value::Text(v.clone())),
+        }
+    }
+    fn read_reference(
+        &self,
+        value: Value,
+        frames: &[Frame],
+        span: Option<Span>,
+    ) -> Result<Value, RuntimeError> {
+        let Value::Reference { frame_id, place } = value else {
+            return Err(self.error("dereference operand is not a reference", span));
+        };
+        let owner = frames
+            .iter()
+            .find(|f| f.id == frame_id)
+            .ok_or_else(|| self.error("reference outlived its call frame", span))?;
+        match place {
+            Place::Local(i) => owner
+                .locals
+                .get(i as usize)
+                .and_then(Clone::clone)
+                .ok_or_else(|| self.error("reference points to an uninitialized local", span)),
+            Place::Parameter(i) => owner
+                .params
+                .get(i as usize)
+                .cloned()
+                .ok_or_else(|| self.error("reference points to a missing parameter", span)),
+        }
+    }
+    fn write_reference(
+        &self,
+        reference: Value,
+        value: Value,
+        frames: &mut [Frame],
+        span: Option<Span>,
+    ) -> Result<(), RuntimeError> {
+        let Value::Reference { frame_id, place } = reference else {
+            return Err(self.error("store target is not a reference", span));
+        };
+        let owner = frames
+            .iter_mut()
+            .find(|f| f.id == frame_id)
+            .ok_or_else(|| self.error("reference outlived its call frame", span))?;
+        match place {
+            Place::Local(i) => {
+                let slot = owner
+                    .locals
+                    .get_mut(i as usize)
+                    .ok_or_else(|| self.error("reference local index is invalid", span))?;
+                *slot = Some(value);
+                Ok(())
+            }
+            Place::Parameter(i) => {
+                let slot = owner
+                    .params
+                    .get_mut(i as usize)
+                    .ok_or_else(|| self.error("reference parameter index is invalid", span))?;
+                *slot = value;
+                Ok(())
+            }
+        }
+    }
+    fn local_integer(
+        &self,
+        frame: &Frame,
+        id: u32,
+        span: Option<Span>,
+    ) -> Result<i64, RuntimeError> {
+        match frame.locals.get(id as usize).and_then(Clone::clone) {
+            Some(Value::Integer(v)) => Ok(v),
+            _ => Err(self.error("iterator cursor is not an initialized Integer", span)),
+        }
+    }
+    fn current_span(&self, frames: &[Frame]) -> Option<Span> {
+        let f = frames.last()?;
+        self.function_indices
+            .get(&f.function)
+            .and_then(|i| self.module.functions.get(*i))
+            .and_then(|fun| fun.code.get(f.pc))
+            .map(|i| i.span)
+    }
+    fn error(&self, message: impl Into<String>, span: Option<Span>) -> RuntimeError {
+        RuntimeError {
+            message: message.into(),
+            span,
+        }
+    }
+}
+fn binary(op: BinOp, left: Value, right: Value, span: Option<Span>) -> Result<Value, RuntimeError> {
+    let err = |msg: &str| RuntimeError {
+        message: msg.into(),
+        span,
+    };
+    use BinOp::*;
+    let result = match op {
+        Add => match (left, right) {
+            (Value::Integer(a), Value::Integer(b)) => Value::Integer(
+                a.checked_add(b)
+                    .ok_or_else(|| err("integer addition overflow"))?,
+            ),
+            (Value::Float(a), Value::Float(b)) => Value::Float(a + b),
+            _ => return Err(err("addition operands have incompatible runtime types")),
+        },
+        Sub => match (left, right) {
+            (Value::Integer(a), Value::Integer(b)) => Value::Integer(
+                a.checked_sub(b)
+                    .ok_or_else(|| err("integer subtraction overflow"))?,
+            ),
+            (Value::Float(a), Value::Float(b)) => Value::Float(a - b),
+            _ => return Err(err("subtraction operands have incompatible runtime types")),
+        },
+        Mul => match (left, right) {
+            (Value::Integer(a), Value::Integer(b)) => Value::Integer(
+                a.checked_mul(b)
+                    .ok_or_else(|| err("integer multiplication overflow"))?,
+            ),
+            (Value::Float(a), Value::Float(b)) => Value::Float(a * b),
+            _ => {
+                return Err(err(
+                    "multiplication operands have incompatible runtime types",
+                ))
+            }
+        },
+        Div => match (left, right) {
+            (Value::Integer(_), Value::Integer(0)) => return Err(err("division by zero")),
+            (Value::Integer(a), Value::Integer(b)) => Value::Integer(
+                a.checked_div(b)
+                    .ok_or_else(|| err("integer division overflow"))?,
+            ),
+            (Value::Float(a), Value::Float(b)) => Value::Float(a / b),
+            _ => return Err(err("division operands have incompatible runtime types")),
+        },
+        Rem => match (left, right) {
+            (Value::Integer(_), Value::Integer(0)) => return Err(err("remainder by zero")),
+            (Value::Integer(a), Value::Integer(b)) => Value::Integer(
+                a.checked_rem(b)
+                    .ok_or_else(|| err("integer remainder overflow"))?,
+            ),
+            (Value::Float(a), Value::Float(b)) => Value::Float(a % b),
+            _ => return Err(err("remainder operands have incompatible runtime types")),
+        },
+        Eq => Value::Boolean(left == right),
+        Ne => Value::Boolean(left != right),
+        Lt | Le | Gt | Ge => {
+            let ordering = match (left, right) {
+                (Value::Integer(a), Value::Integer(b)) => a.partial_cmp(&b),
+                (Value::Float(a), Value::Float(b)) => a.partial_cmp(&b),
+                (Value::Character(a), Value::Character(b)) => a.partial_cmp(&b),
+                _ => return Err(err("comparison operands have incompatible runtime types")),
+            }
+            .ok_or_else(|| err("unordered floating-point comparison"))?;
+            Value::Boolean(match op {
+                Lt => ordering.is_lt(),
+                Le => ordering.is_le(),
+                Gt => ordering.is_gt(),
+                Ge => ordering.is_ge(),
+                _ => false,
+            })
+        }
+        And | Or => {
+            let (Value::Boolean(a), Value::Boolean(b)) = (left, right) else {
+                return Err(err("boolean operation expected Boolean operands"));
+            };
+            Value::Boolean(if op == And { a && b } else { a || b })
+        }
+    };
+    Ok(result)
+}

@@ -54,3 +54,53 @@ fn check_reports_every_semantic_error() {
 fn ast_does_not_require_a_well_typed_program() {
     assert_eq!(nimble(&["ast", "type_errors.nimble"]).0, 0);
 }
+
+#[test]
+fn ir_lowers_and_displays_hello_program() {
+    let (code, stdout, stderr) = nimble(&["ir", "hello.nimble"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("CallBuiltin"));
+    assert!(stdout.contains("Hello, Nimble!"));
+}
+
+#[test]
+fn ir_handles_functions_aggregates_references_and_loops() {
+    let (code, stdout, stderr) = nimble(&["ir", "ir.nimble"]);
+    assert_eq!(code, 0, "{stderr}");
+    for expected in [
+        "global BASE",
+        "type Point struct",
+        "ConstructVariant",
+        "BorrowPlace",
+        "IterHasNext",
+        "br_if",
+    ] {
+        assert!(stdout.contains(expected), "missing {expected}: {stdout}");
+    }
+}
+
+#[test]
+fn bytecode_and_run_commands_execute_the_vm_pipeline() {
+    let (code, stdout, stderr) = nimble(&["bytecode", "hello.nimble"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("CallBuiltin"));
+    assert!(stdout.contains("fn main"));
+
+    let (code, stdout, stderr) = nimble(&["run", "hello.nimble"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "Hello, Nimble!");
+}
+
+#[test]
+fn vm_runs_examples_for_calls_and_control_flow() {
+    for (file, expected) in [
+        ("arithmetic.nimble", "5"),
+        ("flow.nimble", "3"),
+        ("recursion.nimble", "120"),
+        ("ir.nimble", "442"),
+    ] {
+        let (code, stdout, stderr) = nimble(&["run", file]);
+        assert_eq!(code, 0, "{file}: {stderr}");
+        assert_eq!(stdout, expected, "{file}");
+    }
+}

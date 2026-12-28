@@ -13,8 +13,16 @@ use std::collections::HashSet;
 /// Bounds the checker's recursion on very long operator or postfix chains.
 const MAX_EXPR_DEPTH: usize = 2000;
 
-pub fn check_program(program: &Program, env: &mut Env, errors: &mut Vec<Diagnostic>) {
-    let values = globals::check_globals(program, env, errors);
+pub fn check_program(
+    program: &Program,
+    env: &mut Env,
+    errors: &mut Vec<Diagnostic>,
+) -> (
+    std::collections::HashMap<Span, Ty>,
+    std::collections::HashMap<Span, ResolvedIdentifier>,
+) {
+    let (values, mut expression_types, mut resolved_names) =
+        globals::check_globals(program, env, errors);
     let mut bodies = Vec::new();
     let functions = program.items.iter().filter_map(|item| match &item.kind {
         ItemKind::Function(f) => Some(f),
@@ -23,9 +31,12 @@ pub fn check_program(program: &Program, env: &mut Env, errors: &mut Vec<Diagnost
     for (index, function) in functions.enumerate() {
         let mut checker = Checker::new(env, errors);
         checker.function(index, function);
+        expression_types.extend(checker.resolved_expression_types());
+        resolved_names.extend(checker.resolved_names().iter().map(|(k, v)| (*k, *v)));
         bodies.push(checker.uses);
     }
     globals::check_cycles_through_functions(program, &values, &bodies, errors);
+    (expression_types, resolved_names)
 }
 
 /// A module-level value or function, as a node in the reference graph.
@@ -34,6 +45,17 @@ pub(super) enum Node {
     Value(usize),
     Function(usize),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedIdentifier {
+    Local(Span),
+    Function(usize),
+    Global(usize),
+    Type(usize),
+    Module,
+}
+pub(super) type ExpressionMap = std::collections::HashMap<Span, Ty>;
+pub(super) type ResolutionMap = std::collections::HashMap<Span, ResolvedIdentifier>;
 
 /// State for checking one function body or one module-level initializer.
 struct Checker<'a> {
@@ -52,6 +74,8 @@ struct Checker<'a> {
     depth: usize,
     /// Module-level values and functions referred to.
     uses: Vec<Node>,
+    expression_types: Vec<(Span, Ty)>,
+    resolved_names: std::collections::HashMap<Span, ResolvedIdentifier>,
 }
 
 impl<'a> Checker<'a> {
@@ -68,11 +92,24 @@ impl<'a> Checker<'a> {
             pending: Vec::new(),
             depth: 0,
             uses: Vec::new(),
+            expression_types: Vec::new(),
+            resolved_names: std::collections::HashMap::new(),
         }
     }
 
     fn show(&self, ty: &Ty) -> String {
         self.env.show(&self.infer.resolve(ty))
+    }
+
+    pub(super) fn resolved_expression_types(&self) -> Vec<(Span, Ty)> {
+        self.expression_types
+            .iter()
+            .map(|(span, ty)| (*span, self.infer.resolve(ty)))
+            .collect()
+    }
+
+    pub(super) fn resolved_names(&self) -> &std::collections::HashMap<Span, ResolvedIdentifier> {
+        &self.resolved_names
     }
 
     fn type_error(&mut self, message: impl Into<String>, span: Span) {

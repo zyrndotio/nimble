@@ -8,10 +8,56 @@ mod builtins;
 mod check;
 mod collect;
 mod symbols;
-mod types;
+pub mod types;
+pub use check::ResolvedIdentifier;
 
 use crate::ast::Program;
 use crate::diagnostic::Diagnostic;
+use crate::diagnostic::Span;
+use crate::{ast, semantic::types::Ty};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParameterInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub span: Span,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionInfo {
+    pub name: String,
+    pub generics: Vec<String>,
+    pub params: Vec<ParameterInfo>,
+    pub result: Ty,
+    pub span: Span,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobalInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub mutable: bool,
+    pub span: Span,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeShapeInfo {
+    Struct(Vec<(String, Ty)>),
+    Enum(Vec<(String, Vec<Ty>)>),
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeInfo {
+    pub name: String,
+    pub generics: Vec<String>,
+    pub shape: TypeShapeInfo,
+    pub span: Span,
+}
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AnalysisInfo {
+    pub expression_types: HashMap<Span, Ty>,
+    pub functions: Vec<FunctionInfo>,
+    pub globals: Vec<GlobalInfo>,
+    pub types: Vec<TypeInfo>,
+    pub resolved_names: HashMap<Span, check::ResolvedIdentifier>,
+}
 
 const MAX_ERRORS: usize = 100;
 /// Expression checking recurses, so it gets its own stack of a known size.
@@ -25,6 +71,107 @@ pub fn analyze(program: &Program) -> Vec<Diagnostic> {
             .spawn_scoped(scope, || run(program));
         match worker.expect("cannot start the analysis thread").join() {
             Ok(errors) => errors,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+/// Runs the same checker as [`analyze`] and returns its resolved semantic snapshot.
+pub fn analyze_with_info(program: &Program) -> (Vec<Diagnostic>, AnalysisInfo) {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(scope, || {
+                let mut errors = Vec::new();
+                let mut env = collect::collect(program, &mut errors);
+                let (expression_types, resolved_names) =
+                    check::check_program(program, &mut env, &mut errors);
+                errors.sort_by_key(|e| e.span.start);
+                errors.truncate(MAX_ERRORS);
+                let functions = env
+                    .functions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, sig)| {
+                        let f = program
+                            .items
+                            .iter()
+                            .filter_map(|item| match &item.kind {
+                                ast::ItemKind::Function(f) => Some(f),
+                                _ => None,
+                            })
+                            .nth(i)?;
+                        let parameter_info = f
+                            .params
+                            .iter()
+                            .zip(&sig.params)
+                            .map(|(p, ty)| ParameterInfo {
+                                name: p.name.name.clone(),
+                                ty: ty.clone(),
+                                span: p.name.span,
+                            })
+                            .collect();
+                        Some(FunctionInfo {
+                            name: f.name.name.clone(),
+                            generics: sig.generics.clone(),
+                            params: parameter_info,
+                            result: sig.result.clone(),
+                            span: f.name.span,
+                        })
+                    })
+                    .collect();
+                let globals = env
+                    .values
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, value)| {
+                        let b = program
+                            .items
+                            .iter()
+                            .filter_map(|item| match &item.kind {
+                                ast::ItemKind::Binding(b) => Some(b),
+                                _ => None,
+                            })
+                            .nth(i)?;
+                        Some(GlobalInfo {
+                            name: b.name.name.clone(),
+                            ty: value.ty.clone()?,
+                            mutable: b.kind == ast::BindingKind::Var,
+                            span: b.name.span,
+                        })
+                    })
+                    .collect();
+                let types = env
+                    .types
+                    .iter()
+                    .filter_map(|def| {
+                        let span = env.spans.get(&def.name).copied()?;
+                        let shape = match &def.shape {
+                            collect::Shape::Struct(fields) => TypeShapeInfo::Struct(fields.clone()),
+                            collect::Shape::Enum(variants) => TypeShapeInfo::Enum(variants.clone()),
+                        };
+                        Some(TypeInfo {
+                            name: def.name.clone(),
+                            generics: def.generics.clone(),
+                            shape,
+                            span,
+                        })
+                    })
+                    .collect();
+                (
+                    errors,
+                    AnalysisInfo {
+                        expression_types,
+                        functions,
+                        globals,
+                        types,
+                        resolved_names,
+                    },
+                )
+            })
+            .expect("cannot start the analysis thread");
+        match worker.join() {
+            Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
         }
     })

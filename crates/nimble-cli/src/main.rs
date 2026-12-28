@@ -5,6 +5,9 @@ const USAGE: &str = "Usage:
   nimble check <file.nimble>...   check syntax, names and types
   nimble tokens <file.nimble>     print the token stream
   nimble ast <file.nimble>        print the syntax tree
+  nimble ir <file.nimble>         lower and print validated IR
+  nimble bytecode <file.nimble>   print verified bytecode
+  nimble run <file.nimble>        execute the program in the Nimble VM
   nimble --version";
 
 fn main() -> ExitCode {
@@ -23,7 +26,15 @@ fn main() -> ExitCode {
             let worst = files.iter().map(|f| run(cmd, f)).max().unwrap_or(0);
             ExitCode::from(worst)
         }
-        Some((cmd, [file])) if cmd == "tokens" || cmd == "ast" => ExitCode::from(run(cmd, file)),
+        Some((cmd, [file]))
+            if cmd == "tokens"
+                || cmd == "ast"
+                || cmd == "ir"
+                || cmd == "bytecode"
+                || cmd == "run" =>
+        {
+            ExitCode::from(run(cmd, file))
+        }
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -53,6 +64,40 @@ fn run(command: &str, path: &str) -> u8 {
                 }
             }),
         "ast" => nimble_compiler::check(&source).map(|program| println!("{program:#?}")),
+        "ir" => nimble_compiler::analyze_with_info(&source).and_then(|(program, info)| {
+            let module = nimble_compiler::ir::lower(&program, &info)?;
+            let errors = nimble_compiler::ir::validate(&module);
+            if errors.is_empty() {
+                print!("{module}");
+                Ok(())
+            } else {
+                Err(errors)
+            }
+        }),
+        "bytecode" => nimble_compiler::compile_bytecode(&source).map(|module| print!("{module}")),
+        "run" => match nimble_compiler::compile_bytecode(&source) {
+            Err(errors) => Err(errors),
+            Ok(module) => {
+                match nimble_compiler::vm::Vm::new(&module, nimble_compiler::vm::Config::default())
+                {
+                    Err(error) => {
+                        render_runtime_error(path, &source, &error);
+                        return 1;
+                    }
+                    Ok(mut vm) => match vm.run_main() {
+                        Ok(_) => {
+                            print!("{}", vm.output());
+                            return 0;
+                        }
+                        Err(error) => {
+                            print!("{}", vm.output());
+                            render_runtime_error(path, &source, &error);
+                            return 1;
+                        }
+                    },
+                }
+            }
+        },
         _ => nimble_compiler::analyze(&source).map(|program| {
             let n = program.items.len();
             let s = if n == 1 { "" } else { "s" };
@@ -68,5 +113,17 @@ fn run(command: &str, path: &str) -> u8 {
             eprintln!("{path}: {} error(s)", errors.len());
             1
         }
+    }
+}
+
+fn render_runtime_error(path: &str, source: &str, error: &nimble_compiler::vm::RuntimeError) {
+    if let Some(span) = error.span {
+        eprintln!(
+            "{}",
+            nimble_compiler::diagnostic::Diagnostic::typing(error.message.clone(), span)
+                .render(path, source)
+        );
+    } else {
+        eprintln!("runtime error: {}", error.message);
     }
 }

@@ -86,6 +86,7 @@ impl Checker<'_> {
             self.type_error("the type of this expression is too complex", expr.span);
             typed = error();
         }
+        self.expression_types.push((expr.span, typed.ty.clone()));
         typed
     }
 
@@ -162,6 +163,8 @@ impl Checker<'_> {
 
     fn name(&mut self, name: &Ident) -> Typed {
         if let Some(local) = self.scopes.lookup(&name.name) {
+            self.resolved_names
+                .insert(name.span, super::ResolvedIdentifier::Local(local.span));
             let place = match local.kind {
                 LocalKind::Var => Place::Mutable,
                 kind => Place::ReadOnly(format!("`{}` is {}", name.name, kind.describe())),
@@ -173,6 +176,8 @@ impl Checker<'_> {
         }
         let what = match self.env.globals.get(&name.name) {
             Some(Global::Value(index)) => {
+                self.resolved_names
+                    .insert(name.span, super::ResolvedIdentifier::Global(*index));
                 self.uses.push(Node::Value(*index));
                 let global = &self.env.values[*index];
                 let place = match global.kind {
@@ -188,9 +193,21 @@ impl Checker<'_> {
                     place,
                 };
             }
-            Some(Global::Function(_)) => "a function; call it with `(...)`",
-            Some(Global::Type(_)) => "a type, not a value",
-            Some(Global::Module(true)) => "a module, not a value",
+            Some(Global::Function(index)) => {
+                self.resolved_names
+                    .insert(name.span, super::ResolvedIdentifier::Function(*index));
+                "a function; call it with `(...)`"
+            }
+            Some(Global::Type(index)) => {
+                self.resolved_names
+                    .insert(name.span, super::ResolvedIdentifier::Type(*index));
+                "a type, not a value"
+            }
+            Some(Global::Module(true)) => {
+                self.resolved_names
+                    .insert(name.span, super::ResolvedIdentifier::Module);
+                "a module, not a value"
+            }
             Some(Global::Module(false)) => return error(),
             None => {
                 self.undefined("variable", &name.name, name.span);
@@ -714,6 +731,8 @@ impl Checker<'_> {
             ExprKind::Name(name) if self.scopes.lookup(&name.name).is_none() => {
                 match env.globals.get(&name.name) {
                     Some(Global::Function(index)) => {
+                        self.resolved_names
+                            .insert(name.span, super::ResolvedIdentifier::Function(*index));
                         self.uses.push(Node::Function(*index));
                         let s = &env.functions[*index];
                         let callable = Callable {

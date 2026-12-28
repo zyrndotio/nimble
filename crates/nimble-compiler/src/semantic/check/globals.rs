@@ -7,12 +7,19 @@ use crate::semantic::symbols::Global;
 use crate::semantic::types::Ty;
 use std::collections::HashSet;
 
+type GlobalCheckResult = (Vec<Vec<Node>>, super::ExpressionMap, super::ResolutionMap);
+type OneGlobalResult = (
+    Vec<Node>,
+    Vec<(crate::diagnostic::Span, Ty)>,
+    Vec<(crate::diagnostic::Span, super::ResolvedIdentifier)>,
+);
+
 /// Checks every initializer and returns what each one refers to.
 pub fn check_globals(
     program: &Program,
     env: &mut Env,
     errors: &mut Vec<Diagnostic>,
-) -> Vec<Vec<Node>> {
+) -> GlobalCheckResult {
     let bindings: Vec<&Binding> = program
         .items
         .iter()
@@ -35,6 +42,8 @@ pub fn check_globals(
     }
     let mut state = vec![State::New; bindings.len()];
     let mut uses = vec![Vec::new(); bindings.len()];
+    let mut expression_types = std::collections::HashMap::new();
+    let mut resolved_names = std::collections::HashMap::new();
     for root in 0..bindings.len() {
         let mut stack = vec![(root, 0)];
         while let Some((index, next)) = stack.pop() {
@@ -60,12 +69,16 @@ pub fn check_globals(
                     State::Done => {}
                 }
             } else {
-                uses[index] = check_one(index, bindings[index], env, errors);
+                let (found_uses, found_types, found_resolved) =
+                    check_one(index, bindings[index], env, errors);
+                uses[index] = found_uses;
+                expression_types.extend(found_types);
+                resolved_names.extend(found_resolved);
                 state[index] = State::Done;
             }
         }
     }
-    uses
+    (uses, expression_types, resolved_names)
 }
 
 /// Rejects `let a = g()` where `g` reads `a`. Direct cycles between values are
@@ -108,15 +121,21 @@ fn check_one(
     binding: &Binding,
     env: &mut Env,
     errors: &mut Vec<Diagnostic>,
-) -> Vec<Node> {
+) -> OneGlobalResult {
     let mut checker = Checker::new(env, errors);
     let annotation = env.values[index].ty.clone();
     let inferred = checker.initializer(binding, annotation.as_ref());
     checker.finish();
     let ty = checker.infer.resolve(&inferred);
     let uses = std::mem::take(&mut checker.uses);
+    let types = checker.resolved_expression_types();
+    let resolved = checker
+        .resolved_names()
+        .iter()
+        .map(|(k, v)| (*k, *v))
+        .collect();
     env.values[index].ty = Some(annotation.unwrap_or(ty));
-    uses
+    (uses, types, resolved)
 }
 
 /// The module-level values named anywhere in an initializer.
