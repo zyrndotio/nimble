@@ -1,0 +1,206 @@
+use nimble_compiler::{analyze, diagnostic::Diagnostic};
+
+fn module(body: &str) -> String {
+    format!("module own\nuse standard.console\n{body}\n")
+}
+fn errors(source: &str) -> Vec<Diagnostic> {
+    analyze(source).err().unwrap_or_default()
+}
+fn ok(source: &str) {
+    let found = errors(source);
+    assert!(found.is_empty(), "{source}\n{found:#?}");
+}
+fn has(source: &str, message: &str) {
+    let found = errors(source);
+    assert!(
+        found.iter().any(|d| d.message.contains(message)),
+        "{source}\n{found:#?}"
+    );
+}
+
+#[test]
+fn owned_text_moves_and_reports_the_original_move_site() {
+    let source = module(
+        "fn main() { let original = \"first\"\nlet moved = original\nconsole.write(original) }",
+    );
+    let found = errors(&source);
+    let error = found
+        .iter()
+        .find(|d| d.message.contains("use of moved value"))
+        .expect("use after move");
+    assert!(error
+        .note
+        .as_ref()
+        .is_some_and(|(note, _)| note.contains("moved here")));
+    assert!(error.help.is_some());
+}
+
+#[test]
+fn moved_mutable_value_can_be_reinitialized() {
+    ok(&module("fn main() { var value = \"old\"\nlet moved = value\nvalue = \"new\"\nconsole.write(value) }"));
+}
+
+#[test]
+fn copy_values_and_shared_references_can_be_reused() {
+    ok(&module("fn main() { let value = 3\nlet a = value\nlet b = value\nvar n = 4\nlet first = &n\nlet second = &n\nconsole.write(*first)\nconsole.write(*second) }"));
+}
+
+#[test]
+fn mutable_and_shared_borrows_conflict_with_each_other_and_direct_access() {
+    has(
+        &module("fn main() { var value = 1\nlet shared = &value\nlet unique = &mut value }"),
+        "mutable borrow while another borrow",
+    );
+    has(
+        &module("fn main() { var value = 1\nlet unique = &mut value\nvalue = 2 }"),
+        "cannot mutate a value while it is borrowed",
+    );
+    has(
+        &module("fn main() { var value = 1\nlet shared = &value\nvalue = 2 }"),
+        "cannot mutate a value while it is borrowed",
+    );
+}
+
+#[test]
+fn mutable_borrow_is_usable_through_its_reference_and_call() {
+    ok(&module("fn increment(value: &mut Integer) { *value = *value + 1 }\nfn main() { var count = 0\nlet reference = &mut count\n*reference = *reference + 1 }"));
+    ok(&module("fn increment(value: &mut Integer) { *value = *value + 1 }\nfn main() { var count = 0\nincrement(&mut count) }"));
+    has(&module("fn pair(first: &mut Integer, second: &mut Integer) {}\nfn main() { var value = 0\nlet reference = &mut value\npair(reference, reference) }"), "mutable borrow while another borrow");
+    has(&module("fn main() { var value = 0\nlet unique = &mut value\nlet shared = &*unique\nlet moved = unique }"), "cannot move a value while it is borrowed");
+    ok(&module("fn pair(first: &Integer, second: &Integer) {}\nfn main() { var value = 1\nlet reference = &value\npair(reference, reference) }"));
+    has(&module("fn identity(value: &mut Integer) -> &mut Integer { give value }\nfn main() { var value = 0\nlet first = &mut value\nlet second = identity(first)\n*second = 1\n*first = 2 }"), "use of moved value");
+    has(&module("fn main() { var value = 0\nlet unique = &mut value\nlet child = &mut *unique\n*unique = 1\n*child = 2 }"), "cannot mutate a value while it is borrowed");
+    ok(&module("fn main() { var value = 0\nlet unique = &mut value\nwhen true { let child = &mut *unique\n*child = 1 }\n*unique = 2 }"));
+}
+
+#[test]
+fn move_only_function_arguments_transfer_ownership_and_returns_transfer_back() {
+    has(&module("fn take(value: Text) { console.write(value) }\nfn main() { let value = \"owned\"\ntake(value)\nconsole.write(value) }"), "use of moved value");
+    ok(&module("fn create() -> Text { give \"created\" }\nfn main() { let value = create()\nconsole.write(value) }"));
+}
+
+#[test]
+fn aggregate_and_collection_bindings_move_as_whole_values() {
+    has(&module("type Holder { value: Text }\nfn main() { let first = Holder { value: \"owned\" }\nlet second = first\nconsole.write(first.value) }"), "use of moved value");
+    has(&module("fn main() { let first: List<Text> = [\"owned\"]\nlet second = first\nconsole.write(first[0]) }"), "use of moved value");
+    has(&module("enum Message { Text(Text) }\nfn main() { let first = Message.Text(\"owned\")\nlet second = first\nlet third = first }"), "use of moved value");
+}
+
+#[test]
+fn current_grammar_requires_local_initializers() {
+    let found = errors(&module("fn main() { var value: Integer }"));
+    assert!(
+        found
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("initial value")),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn lexical_borrows_end_with_their_inner_scope() {
+    ok(&module("fn main() { var value = 1\nwhen true { let reference = &value\nconsole.write(*reference) }\nvalue = 2 }"));
+    ok(&module(
+        "fn main() { let value = \"owned\"\nconsole.write(value)\nconsole.write(value) }",
+    ));
+}
+
+#[test]
+fn assigning_references_preserves_loans_and_prevents_mutable_aliases() {
+    has(&module("fn main() { var value = 1\nlet unique = &mut value\nlet other = unique\n*other = 2\n*unique = 3 }"), "use of moved value");
+    has(&module("fn main() { var value = 1\nvar reference: &Integer = &value\nwhen true { let inner = 2\nreference = &inner } }"), "reference escapes the scope");
+}
+
+#[test]
+fn global_reference_storage_and_nested_reference_aggregates_are_rejected() {
+    has(
+        &module("var global: &Integer = &1\nfn main() {}"),
+        "global values containing references",
+    );
+    has(
+        &module("type Wrapper { values: List<&Integer> }\nfn take(value: Wrapper) {}"),
+        "nested references are not supported",
+    );
+    has(
+        &module("const GLOBAL: Text = \"owned\"\nfn main() { let local = GLOBAL }"),
+        "moving a non-Copy global value",
+    );
+    ok(&module("fn pair(first: &Integer, second: &Integer) {}\nfn main() { var value = 1\nlet reference = &value\npair(reference, reference) }"));
+    has(&module("fn identity(value: &mut Integer) -> &mut Integer { give value }\nfn main() { var value = 0\nlet first = &mut value\nlet second = identity(first)\n*second = 1\n*first = 2 }"), "use of moved value");
+}
+
+#[test]
+fn moving_a_borrowed_owned_value_is_rejected() {
+    has(
+        &module("fn main() { let value = \"owned\"\nlet reference = &value\nlet moved = value }"),
+        "cannot move a value while it is borrowed",
+    );
+}
+
+#[test]
+fn reference_to_local_cannot_escape_and_parameter_reference_can_return() {
+    has(
+        &module("fn invalid() -> &Integer { var value = 1\ngive &value }"),
+        "cannot escape this function",
+    );
+    has(
+        &module("fn invalid(value: Integer) -> &Integer { give &value }"),
+        "cannot escape this function",
+    );
+    ok(&module(
+        "fn identity(value: &Integer) -> &Integer { give value }",
+    ));
+    ok(&module("fn identity(value: &Integer) -> &Integer { give value }\nfn main() { var number = 3\nlet alias = identity(&number)\nconsole.write(*alias) }"));
+}
+
+#[test]
+fn local_reference_cannot_escape_its_nested_scope() {
+    has(&module("fn main() { var outer = 0\nvar reference: &Integer = &outer\nwhen true { let inner = 1\nreference = &inner } }"), "reference escapes the scope");
+}
+
+#[test]
+fn joins_preserve_maybe_moved_and_allow_reinitialization_on_all_paths() {
+    has(&module("fn main() { let value = \"owned\"\nwhen true { let taken = value } otherwise {}\nconsole.write(value) }"), "may have been moved");
+    ok(&module("fn main() { var value = \"owned\"\nwhen true { let taken = value\nvalue = \"left\" } otherwise { value = \"right\" }\nconsole.write(value) }"));
+    has(&module("fn main() { var value = \"owned\"\nlet moved = value\nwhen true { value = \"new\" }\nconsole.write(value) }"), "may have been moved");
+}
+
+#[test]
+fn loops_analyze_back_edges_and_keep_zero_iteration_paths() {
+    has(
+        &module("fn main() { var value = \"owned\"\nwhile true { let taken = value } }"),
+        "moved",
+    );
+    ok(&module("fn main() { var value = \"owned\"\nwhile false { let taken = value }\nvalue = \"again\"\nconsole.write(value) }"));
+}
+
+#[test]
+fn early_returns_only_join_continuing_paths() {
+    ok(&module("fn consume_when_true(condition: Boolean) { let value = \"owned\"\nwhen condition { let moved = value\ngive }\nconsole.write(value) }"));
+}
+
+#[test]
+fn noncopy_struct_field_transfer_moves_the_whole_struct() {
+    has(&module("type Person { name: Text }\nfn main() { let person = Person { name: \"Nim\" }\nlet name = person.name\nconsole.write(person.name) }"), "use of moved value");
+}
+
+#[test]
+fn diagnostic_points_at_use_and_move_locations() {
+    let source = module("fn main() { let value = \"x\"\nlet moved = value\nconsole.write(value) }");
+    let error = errors(&source)
+        .into_iter()
+        .find(|d| d.message.contains("moved value"))
+        .unwrap();
+    assert!(error.span.start > 0);
+    assert!(error.note.unwrap().1.start < error.span.start);
+}
+
+#[test]
+fn malformed_or_hostile_ownership_inputs_never_panic() {
+    for source in [
+        "module own\nfn main( {",
+        "module own\nfn main() { let value = \"x\"\nlet moved = value\nconsole.write(value) }",
+    ] {
+        let _ = errors(source);
+    }
+}
