@@ -13,10 +13,13 @@ Lowering supports primitive constants, local/parameter/global reads and writes,
 arithmetic/comparison/boolean expressions, direct calls, `console.write`,
 returns, `when`, `while`, `each` over ranges/lists/arrays, structs, enum
 variants, lists/maps, indexing, and local/parameter reference operations.
-Unsupported cases include interpolated strings, global initializers beyond
-constants and direct global references, field/index assignment, and borrowing
-places other than locals or parameters. Unsupported constructs return
-source-located diagnostics.
+Mutable field and list/array element assignment lowers to `StorePlace`, which
+preserves a root plus field/index projections through validation and bytecode
+generation. Stores require an initialized mutable local/global root or a valid
+mutable reference; direct parameter assignment and map index assignment remain
+unsupported. Interpolated strings and global initializers beyond constants
+remain unsupported. Borrowing is limited to locals and parameters. Unsupported
+constructs return source-located diagnostics.
 
 The validator checks identifiers and references, operand types, instruction
 result types, calls, writes, returns, collection and aggregate operations,

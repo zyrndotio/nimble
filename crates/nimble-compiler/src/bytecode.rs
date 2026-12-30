@@ -1666,14 +1666,12 @@ fn verify_operation_types(
                 invalid("iterator cursor must be an Integer local", errors);
             }
         }
-        Instruction::StoreThrough { reference, value } => {
-            if !matches!((ty_of(reference, errors), ty_of(value, errors)), (Some(Ty::Ref { mutable: true, inner }), Some(value)) if *inner == value)
-            {
-                invalid(
-                    "store-through requires a mutable reference and matching value",
-                    errors,
-                );
-            }
+        Instruction::StoreThrough { reference, value } if !matches!((ty_of(reference, errors), ty_of(value, errors)), (Some(Ty::Ref { mutable: true, inner }), Some(value)) if *inner == value) =>
+        {
+            invalid(
+                "store-through requires a mutable reference and matching value",
+                errors,
+            );
         }
         _ => {}
     }

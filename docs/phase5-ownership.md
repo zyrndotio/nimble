@@ -18,7 +18,16 @@ Branch bodies are checked from cloned incoming states. Joins preserve a move
 when every continuing path moves the value and mark it maybe-moved when only
 some paths do. Reinitialization on every path restores availability. Loops
 include the zero-iteration path and iterate their state transfer over the back
-edge. Early-returning paths do not join a continuing path.
+edge. This applies to both `while` and `each`, so moves and loans in one
+iteration are visible to the next. Early-returning paths do not join a
+continuing path.
+
+An `each` over a range with literal bounds where the start is not below the
+end (such as `0..0` or `5..2`) never runs. Its body is still checked, but
+contributes no moves, loans, or reference uses to the code around it. Other
+ranges, including a range held in a local, are assumed to possibly run zero or
+more times. A literally nonempty range is treated the same way, so a move in
+its body is reported as "may have been moved".
 If a reference local has different referents on incoming paths, its joined
 state is marked ambiguous and later use is rejected until it is assigned a
 known referent again.
@@ -243,6 +252,8 @@ Current deliberate restrictions are:
 - list/array bounds are checked at runtime because an index may be dynamic;
 - last-use precision applies to local reference loans, while storing a
   reference beyond the referent's lexical scope remains rejected;
+- borrowing global storage is unsupported, including a field or index
+  projection rooted in a global;
 - references cannot be stored in aggregates, collections, or globals;
 - reference-return summaries support one identifiable direct reference
   parameter, not arbitrary relationships between inputs and outputs;

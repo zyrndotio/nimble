@@ -502,24 +502,60 @@ impl FunctionChecker<'_> {
                     Ty::Range(inner) | Ty::List(inner) | Ty::Array(inner, _) => *inner,
                     _ => Ty::Error,
                 };
-                let before = state.clone();
-                self.scopes.push(vec![loop_id]);
-                state.slots.insert(
-                    loop_id,
-                    Slot {
-                        name: name.name.clone(),
-                        ty: element_ty,
-                        life: Life::Live,
-                        moved_fields: HashMap::new(),
-                        reference_origin: None,
-                        reference_ambiguous: false,
-                    },
-                );
-                self.expire_dead_loans_before_block(statement, body, state);
-                self.block(body, state, true);
-                self.end_scope(state, self.scopes.len() - 1, name.span);
-                self.scopes.pop();
-                *state = join(before.clone(), before, state.clone());
+                let entry = state.clone();
+                let mut head = entry.clone();
+                let mut seen = vec![head.clone()];
+                loop {
+                    let mut back = head.clone();
+                    self.scopes.push(vec![loop_id]);
+                    back.slots.insert(
+                        loop_id,
+                        Slot {
+                            name: name.name.clone(),
+                            ty: element_ty.clone(),
+                            life: Life::Live,
+                            moved_fields: HashMap::new(),
+                            reference_origin: None,
+                            reference_ambiguous: false,
+                        },
+                    );
+                    self.expire_dead_loans_before_block(statement, body, &mut back);
+                    let body_terminates = self.block(body, &mut back, true);
+                    self.end_scope(&mut back, self.scopes.len() - 1, name.span);
+                    self.scopes.pop();
+
+                    if body_terminates || is_statically_empty_range(iterable) {
+                        // A returning iteration has no back edge, and an empty
+                        // range never enters the body. In both cases only the
+                        // zero-iteration path can continue after the loop. The
+                        // body has still been checked, for its diagnostics.
+                        head = entry.clone();
+                        break;
+                    }
+
+                    // An each loop may execute zero times, and any state from one
+                    // iteration may be observed by the next iteration.
+                    let next = join(entry.clone(), head.clone(), back);
+                    if states_equivalent(&next, &head) {
+                        head = next;
+                        break;
+                    }
+                    if seen
+                        .iter()
+                        .any(|previous| states_equivalent(previous, &next))
+                    {
+                        self.report(
+                            "ownership and loan analysis did not converge for this loop",
+                            name.span,
+                            None,
+                            Some("simplify the loop's reference assignments or borrowing pattern"),
+                        );
+                        break;
+                    }
+                    seen.push(next.clone());
+                    head = next;
+                }
+                *state = head;
                 false
             }
             Stmt::Expr(expr) => {
@@ -608,18 +644,14 @@ impl FunctionChecker<'_> {
                     }
                 );
                 let Some(origin) = self.place_root(operand, state) else {
-                    if let ExprKind::Name(name) = &operand.kind {
-                        if matches!(
-                            self.info.resolved_names.get(&name.span),
-                            Some(ResolvedIdentifier::Global(_))
-                        ) {
-                            self.report(
-                                "borrowing global storage is not supported yet",
-                                expr.span,
-                                None,
-                                Some("borrow a local or parameter instead"),
-                            );
-                        }
+                    if let Some(index) = global_place_root(operand, self.info) {
+                        let global_span = self.info.globals.get(index).map(|global| global.span);
+                        self.report(
+                            "borrowing global storage is not supported yet",
+                            expr.span,
+                            global_span.map(|span| ("global is declared here".into(), span)),
+                            Some("borrow a local or parameter instead"),
+                        );
                     }
                     return Eval::new(self.ty(expr));
                 };
@@ -1370,6 +1402,23 @@ fn reference_owner(expr: &Expr, info: &AnalysisInfo) -> Option<Span> {
     }
 }
 
+fn global_place_root(expr: &Expr, info: &AnalysisInfo) -> Option<usize> {
+    match &expr.kind {
+        ExprKind::Name(name) => match info.resolved_names.get(&name.span) {
+            Some(ResolvedIdentifier::Global(index)) => Some(*index),
+            _ => None,
+        },
+        ExprKind::Field { object, .. } | ExprKind::Index { object, .. } => {
+            global_place_root(object, info)
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Deref,
+            operand,
+        } => global_place_root(operand, info),
+        _ => None,
+    }
+}
+
 fn place_field_path(expr: &Expr) -> Option<Vec<String>> {
     match &expr.kind {
         ExprKind::Name(_) => Some(Vec::new()),
@@ -1707,6 +1756,14 @@ fn live_statement(
             }
         }
         Stmt::Each { iterable, body, .. } => {
+            if is_statically_empty_range(iterable) {
+                // Record liveness inside the body so it can still be checked,
+                // but its uses are unreachable and keep no loan alive outside.
+                live_block(body, live_out, info, liveness);
+                let mut live = live_out.clone();
+                add_reference_uses(iterable, info, &mut live);
+                return live;
+            }
             let mut head = live_out.clone();
             loop {
                 let body_in = live_block(body, &head, info, liveness);
@@ -1790,6 +1847,32 @@ fn add_reference_uses(expr: &Expr, info: &AnalysisInfo, live: &mut HashSet<Span>
         | ExprKind::Bool(_)
         | ExprKind::Char(_)
         | ExprKind::Name(_) => {}
+    }
+}
+
+/// Whether an `each` iterable is a range that provably yields no elements.
+///
+/// Ranges exclude their end, so `a..b` is empty when `a >= b`. Only literal
+/// bounds are decided here; anything else, including a range held in a local,
+/// is treated as possibly running.
+fn is_statically_empty_range(iterable: &Expr) -> bool {
+    let ExprKind::Range { start, end } = &iterable.kind else {
+        return false;
+    };
+    matches!(
+        (literal_integer(start), literal_integer(end)),
+        (Some(start), Some(end)) if start >= end
+    )
+}
+
+fn literal_integer(expr: &Expr) -> Option<i128> {
+    match &expr.kind {
+        ExprKind::Int(value) => Some(i128::from(*value)),
+        ExprKind::Unary {
+            op: UnaryOp::Negate,
+            operand,
+        } => literal_integer(operand)?.checked_neg(),
+        _ => None,
     }
 }
 

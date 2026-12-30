@@ -138,6 +138,18 @@ fn global_reference_storage_and_nested_reference_aggregates_are_rejected() {
 }
 
 #[test]
+fn projected_global_borrows_are_rejected() {
+    has(
+        &module("type Cell { value: Integer }\nvar global: Cell = Cell { value: 1 }\nfn main() { let reference = &global.value }"),
+        "borrowing global storage",
+    );
+    has(
+        &module("type Cell { value: Integer }\nvar global: Cell = Cell { value: 1 }\nfn main() { let reference = &mut global.value }"),
+        "borrowing global storage",
+    );
+}
+
+#[test]
 fn moving_a_borrowed_owned_value_is_rejected() {
     ok(&module("fn inspect(value: &Text) {}\nfn main() { let value = \"owned\"\nlet reference = &value\ninspect(reference)\nlet moved = value\nconsole.write(moved) }"));
     has(
@@ -201,6 +213,120 @@ fn loops_analyze_back_edges_and_keep_zero_iteration_paths() {
         "moved",
     );
     ok(&module("fn main() { var value = \"owned\"\nwhile false { let taken = value }\nvalue = \"again\"\nconsole.write(value) }"));
+}
+
+#[test]
+fn each_loops_analyze_back_edges_and_keep_zero_iteration_paths() {
+    has(
+        &module("fn main() { let value = \"owned\"\neach index in 0..2 { let taken = value } }"),
+        "may have been moved",
+    );
+    ok(&module("fn main() { var value = \"owned\"\neach index in 0..0 { let taken = value }\nvalue = \"again\"\nconsole.write(value) }"));
+    ok(&module("fn main() { let value = \"owned\"\neach index in 0..2 { let taken = value\ngive }\nconsole.write(value) }"));
+}
+
+/// A function whose `each` loop over `range` moves `value` in its body.
+fn move_in_each(range: &str, after: &str) -> String {
+    module(&format!(
+        "fn work(low: Integer, high: Integer) {{ var value = \"owned\"\neach index in {range} {{ let taken = value }}\n{after} }}"
+    ))
+}
+
+#[test]
+fn each_over_statically_empty_range_does_not_move_after_the_loop() {
+    for range in ["0..0", "3..3", "5..2", "(0..0)", "-1..-1", "0..-1"] {
+        ok(&move_in_each(range, "console.write(value)"));
+    }
+    // A move made before the loop is not undone by a body that never runs.
+    has(
+        &module("fn main() { var value = \"owned\"\nlet moved = value\neach index in 0..0 { value = \"new\" }\nconsole.write(value) }"),
+        "use of moved value",
+    );
+    // Nested inside a loop that does run, the empty loop still moves nothing.
+    ok(&module("fn main() { let value = \"owned\"\neach outer in 0..3 { each inner in 0..0 { let taken = value } }\nconsole.write(value) }"));
+}
+
+#[test]
+fn each_body_over_empty_range_is_still_checked() {
+    has(
+        &module("fn main() { let value = \"owned\"\neach index in 0..0 { let a = value\nlet b = value } }"),
+        "use of moved value",
+    );
+    has(
+        &module("fn main() { let value = \"owned\"\nlet moved = value\neach index in 0..0 { console.write(value) } }"),
+        "use of moved value",
+    );
+}
+
+#[test]
+fn each_over_nonempty_or_unknown_range_keeps_moves() {
+    for range in [
+        "0..1",
+        "0..2",
+        "-1..0",
+        "low..high",
+        "0..high",
+        "low..0",
+        "0..1 - 1",
+    ] {
+        // Used after the loop, and moved again by a possible second iteration.
+        has(
+            &move_in_each(range, "console.write(value)"),
+            "may have been moved",
+        );
+        has(&move_in_each(range, ""), "may have been moved");
+    }
+    // Only literal bounds in the loop header are evaluated.
+    has(
+        &module("fn main() { let value = \"owned\"\nlet none = 0..0\neach index in none { let taken = value }\nconsole.write(value) }"),
+        "may have been moved",
+    );
+}
+
+#[test]
+fn each_reinitialization_joins_with_the_zero_iteration_path() {
+    for range in ["0..2", "low..high"] {
+        // Restored within the iteration: available on every path.
+        ok(&module(&format!("fn work(low: Integer, high: Integer) {{ var value = \"owned\"\neach index in {range} {{ let taken = value\nvalue = \"next\" }}\nconsole.write(value) }}")));
+        // Restoring after the loop is too late for a second iteration.
+        has(
+            &move_in_each(range, "value = \"again\"\nconsole.write(value)"),
+            "may have been moved",
+        );
+        // A conditional move leaves the value only maybe available.
+        has(
+            &module(&format!("fn work(low: Integer, high: Integer) {{ var value = \"owned\"\neach index in {range} {{ when index == 0 {{ let taken = value }} otherwise {{ value = \"other\" }} }}\nconsole.write(value) }}")),
+            "may have been moved",
+        );
+        // The loop may not run, so it cannot be relied on to reinitialize.
+        has(
+            &module(&format!("fn work(low: Integer, high: Integer) {{ var value = \"owned\"\nlet moved = value\neach index in {range} {{ value = \"new\" }}\nconsole.write(value) }}")),
+            "may have been moved",
+        );
+    }
+}
+
+#[test]
+fn each_borrows_follow_whether_the_body_can_run() {
+    let program = |range: &str| {
+        module(&format!("fn work(high: Integer) {{ var value = 1\nlet reference = &value\nvalue = 2\neach index in {range} {{ console.write(*reference) }} }}"))
+    };
+    ok(&program("0..0"));
+    has(
+        &program("0..2"),
+        "cannot mutate a value while it is borrowed",
+    );
+    has(
+        &program("0..high"),
+        "cannot mutate a value while it is borrowed",
+    );
+    // A borrow still needed after an empty loop stays active.
+    has(
+        &module("fn main() { var value = 1\nlet reference = &value\neach index in 0..0 {}\nvalue = 2\nconsole.write(*reference) }"),
+        "cannot mutate a value while it is borrowed",
+    );
+    // A loan created only inside an unreachable body does not escape it.
+    ok(&module("fn main() { var left = 1\nvar right = 2\nvar reference: &Integer = &left\neach index in 0..0 { reference = &right }\nright = 3\nconsole.write(*reference) }"));
 }
 
 #[test]

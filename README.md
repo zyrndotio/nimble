@@ -26,6 +26,8 @@ Mutable struct fields and list/array elements can be assigned through the
 validated IR, bytecode, and VM pipeline. Map index assignment remains rejected.
 Relationship behavior and asynchronous execution are not implemented. See
 [Phase 4 architecture](docs/phase4-bytecode.md) for VM scope and limitations.
+The current implementation audit and Phase 5.4 status are in
+[the project audit](docs/project-audit-phase5.4.md).
 Type and conversion rules:
 `docs/phase2-semantics.md`.
 
