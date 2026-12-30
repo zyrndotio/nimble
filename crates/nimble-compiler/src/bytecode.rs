@@ -78,6 +78,14 @@ pub enum Instruction {
         destination: u32,
         local: u32,
     },
+    GraphRead {
+        destination: u32,
+        node_id: usize,
+    },
+    GraphUpdate {
+        node_id: usize,
+        value: Operand,
+    },
     WriteLocal {
         local: u32,
         value: Operand,
@@ -224,10 +232,22 @@ pub struct Global {
     pub span: Span,
 }
 #[derive(Debug, Clone, PartialEq)]
+pub struct GraphNode {
+    pub id: usize,
+    pub name: String,
+    pub ty: Ty,
+    pub kind: ir::GraphCellKind,
+    pub initializer: Option<Constant>,
+    pub compute: Option<u32>,
+    pub dependencies: Vec<usize>,
+    pub span: Span,
+}
+#[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     pub constants: Vec<Constant>,
     pub functions: Vec<Function>,
     pub globals: Vec<Global>,
+    pub graph_nodes: Vec<GraphNode>,
     pub types: Vec<ir::TypeDecl>,
 }
 
@@ -243,6 +263,7 @@ pub fn generate(ir: &IrModule) -> Result<Module, Vec<Diagnostic>> {
             constants: vec![],
             functions: vec![],
             globals: vec![],
+            graph_nodes: vec![],
             types: ir.types.clone(),
         },
     };
@@ -263,6 +284,18 @@ pub fn generate(ir: &IrModule) -> Result<Module, Vec<Diagnostic>> {
             mutable: g.mutable,
             initializer,
             span: g.span,
+        });
+    }
+    for node in &ir.graph_nodes {
+        builder.module.graph_nodes.push(GraphNode {
+            id: node.id,
+            name: node.name.clone(),
+            ty: node.ty.clone(),
+            kind: node.kind,
+            initializer: node.initializer.as_ref().map(Constant::from),
+            compute: node.compute.map(|function| function.0),
+            dependencies: node.dependencies.clone(),
+            span: node.span,
         });
     }
     for f in &ir.functions {
@@ -362,6 +395,14 @@ impl Builder {
                     InstructionKind::Read(l) => Instruction::ReadLocal {
                         destination: required_dst(dst, i.span)?,
                         local: l.0,
+                    },
+                    InstructionKind::GraphRead { node_id } => Instruction::GraphRead {
+                        destination: required_dst(dst, i.span)?,
+                        node_id: *node_id,
+                    },
+                    InstructionKind::GraphUpdate { node_id, value } => Instruction::GraphUpdate {
+                        node_id: *node_id,
+                        value: get(value, self),
                     },
                     InstructionKind::Write(l, v) => Instruction::WriteLocal {
                         local: l.0,
@@ -620,6 +661,7 @@ pub fn validate(module: &Module) -> Vec<Diagnostic> {
             ));
         }
     }
+    let pure_functions = bytecode_pure_functions(module);
     let mut global_names = HashSet::new();
     for g in &module.globals {
         if !global_names.insert(g.name.as_str()) {
@@ -644,6 +686,215 @@ pub fn validate(module: &Module) -> Vec<Diagnostic> {
                 ));
             }
         }
+    }
+    let mut graph_nodes = HashMap::new();
+    let mut graph_names = HashSet::new();
+    let mut compute_functions = HashSet::new();
+    let function_names: HashSet<_> = module
+        .functions
+        .iter()
+        .map(|function| function.name.as_str())
+        .collect();
+    let type_names: HashSet<_> = module.types.iter().map(|ty| ty.name.as_str()).collect();
+    for (position, node) in module.graph_nodes.iter().enumerate() {
+        if node.id != position || graph_nodes.insert(node.id, node).is_some() {
+            errors.push(Diagnostic::typing(
+                format!("invalid or duplicate graph node ID {}", node.id),
+                node.span,
+            ));
+        }
+        if !graph_names.insert(node.name.as_str())
+            || function_names.contains(node.name.as_str())
+            || global_names.contains(node.name.as_str())
+            || type_names.contains(node.name.as_str())
+        {
+            errors.push(Diagnostic::typing(
+                format!("duplicate module declaration `{}`", node.name),
+                node.span,
+            ));
+        }
+        if !valid_type(&node.ty, &module.types, &[])
+            || bytecode_type_contains_reference(&node.ty, &module.types, &mut HashSet::new())
+        {
+            errors.push(Diagnostic::typing(
+                format!(
+                    "graph node `{}` has an invalid or reference-containing type",
+                    node.name
+                ),
+                node.span,
+            ));
+        }
+        match node.kind {
+            ir::GraphCellKind::State => {
+                if node.initializer.is_none()
+                    || node.compute.is_some()
+                    || !node.dependencies.is_empty()
+                {
+                    errors.push(Diagnostic::typing(
+                        format!("state graph node `{}` has invalid metadata", node.name),
+                        node.span,
+                    ));
+                }
+                if node
+                    .initializer
+                    .as_ref()
+                    .is_some_and(|constant| const_ty(constant) != node.ty)
+                {
+                    errors.push(Diagnostic::typing(
+                        format!("state graph node `{}` initializer type mismatch", node.name),
+                        node.span,
+                    ));
+                }
+            }
+            ir::GraphCellKind::Derived => {
+                if node
+                    .compute
+                    .is_some_and(|function| !compute_functions.insert(function))
+                {
+                    errors.push(Diagnostic::typing(
+                        format!(
+                            "derived graph node `{}` shares a compute function",
+                            node.name
+                        ),
+                        node.span,
+                    ));
+                }
+                if node.initializer.is_some() {
+                    errors.push(Diagnostic::typing(
+                        format!(
+                            "derived graph node `{}` has a source initializer",
+                            node.name
+                        ),
+                        node.span,
+                    ));
+                }
+                match node
+                    .compute
+                    .and_then(|function| ids.get(&function).copied())
+                {
+                    None => errors.push(Diagnostic::typing(
+                        format!("derived graph node `{}` has no compute function", node.name),
+                        node.span,
+                    )),
+                    Some(function) => {
+                        if !function.params.is_empty()
+                            || !function.locals.is_empty()
+                            || !function.generics.is_empty()
+                            || function.return_type != node.ty
+                        {
+                            errors.push(Diagnostic::typing(
+                                format!(
+                                    "derived graph node `{}` has an invalid compute signature",
+                                    node.name
+                                ),
+                                node.span,
+                            ));
+                        }
+                        for located in &function.code {
+                            if matches!(
+                                &located.instruction,
+                                Instruction::WriteLocal { .. }
+                                    | Instruction::WriteGlobal { .. }
+                                    | Instruction::StoreThrough { .. }
+                                    | Instruction::StorePlace { .. }
+                                    | Instruction::GraphUpdate { .. }
+                                    | Instruction::CallBuiltin { .. }
+                                    | Instruction::BorrowPlace { .. }
+                                    | Instruction::Jump { .. }
+                                    | Instruction::JumpIf { .. }
+                                    | Instruction::IterHasNext { .. }
+                                    | Instruction::IterCurrent { .. }
+                                    | Instruction::IterAdvance { .. }
+                            ) {
+                                errors.push(Diagnostic::typing(
+                                    format!(
+                                        "derived compute function `{}` contains a forbidden effect",
+                                        function.name
+                                    ),
+                                    located.span,
+                                ));
+                            }
+                            if let Instruction::Call {
+                                function: callee, ..
+                            } = located.instruction
+                            {
+                                if !pure_functions.contains(&callee) {
+                                    errors.push(Diagnostic::typing(
+                                        format!("derived compute function `{}` calls a function not proven pure", function.name),
+                                        located.span,
+                                    ));
+                                }
+                            }
+                            if let Instruction::GraphRead { node_id, .. } = &located.instruction {
+                                if !node.dependencies.contains(node_id) {
+                                    errors.push(Diagnostic::typing(
+                                        format!("derived compute function `{}` reads an undeclared graph node", function.name),
+                                        located.span,
+                                    ));
+                                }
+                            }
+                            if instruction_operands(&located.instruction).iter().any(|operand| {
+                                matches!(operand, Operand::Global(index) if module.globals.get(*index as usize).is_some_and(|global| global.mutable))
+                            }) {
+                                errors.push(Diagnostic::typing(
+                                    format!("derived compute function `{}` reads a mutable global", function.name),
+                                    located.span,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut unique_dependencies = HashSet::new();
+        for dependency in &node.dependencies {
+            if !unique_dependencies.insert(*dependency) {
+                errors.push(Diagnostic::typing(
+                    format!("graph node `{}` repeats dependency {dependency}", node.name),
+                    node.span,
+                ));
+            }
+            if !module
+                .graph_nodes
+                .iter()
+                .any(|candidate| candidate.id == *dependency)
+            {
+                errors.push(Diagnostic::typing(
+                    format!(
+                        "graph node `{}` references missing dependency {dependency}",
+                        node.name
+                    ),
+                    node.span,
+                ));
+            }
+        }
+    }
+    for function in &module.functions {
+        if compute_functions.contains(&function.id) {
+            continue;
+        }
+        for located in &function.code {
+            if let Instruction::Call {
+                function: callee, ..
+            } = located.instruction
+            {
+                if compute_functions.contains(&callee) {
+                    errors.push(Diagnostic::typing(
+                        "ordinary bytecode must not call a derived compute function directly",
+                        located.span,
+                    ));
+                }
+            }
+        }
+    }
+    if bytecode_graph_has_cycle(&graph_nodes) {
+        errors.push(Diagnostic::typing(
+            "bytecode graph dependency metadata contains a cycle",
+            module
+                .graph_nodes
+                .first()
+                .map_or(Span::new(0, 0), |node| node.span),
+        ));
     }
     for f in &module.functions {
         if f.code.is_empty() {
@@ -707,6 +958,32 @@ pub fn validate(module: &Module) -> Vec<Diagnostic> {
                             located.span,
                         ));
                     }
+                }
+                Instruction::GraphRead {
+                    destination,
+                    node_id,
+                } => {
+                    check_dest(*destination, f, located.span, &mut errors);
+                    if !graph_nodes.contains_key(node_id) {
+                        errors.push(Diagnostic::typing(
+                            format!("graph read references missing node {node_id}"),
+                            located.span,
+                        ));
+                    }
+                }
+                Instruction::GraphUpdate { node_id, value } => {
+                    match graph_nodes.get(node_id) {
+                        Some(node) if node.kind == ir::GraphCellKind::State => {}
+                        Some(_) => errors.push(Diagnostic::typing(
+                            "graph update target is not a state node",
+                            located.span,
+                        )),
+                        None => errors.push(Diagnostic::typing(
+                            format!("graph update references missing node {node_id}"),
+                            located.span,
+                        )),
+                    }
+                    bad_operand(value, &mut errors);
                 }
                 Instruction::WriteLocal { local, value } => {
                     if *local as usize >= f.locals.len() {
@@ -1386,6 +1663,33 @@ fn verify_operation_types(
         errors.push(Diagnostic::typing(message, located.span));
     };
     match &located.instruction {
+        Instruction::GraphRead {
+            destination: dst,
+            node_id,
+        } => {
+            let node_ty = module
+                .graph_nodes
+                .iter()
+                .find(|node| node.id == *node_id)
+                .map(|node| node.ty.clone());
+            if node_ty.is_none() || node_ty != destination(*dst) {
+                invalid("graph read result type does not match its node", errors);
+            }
+        }
+        Instruction::GraphUpdate { node_id, value } => {
+            let target = module.graph_nodes.iter().find(|node| node.id == *node_id);
+            match target {
+                Some(node) if node.kind == ir::GraphCellKind::State => {
+                    if ty_of(value, errors).as_ref() != Some(&node.ty) {
+                        invalid(
+                            "graph update value type does not match its state node",
+                            errors,
+                        );
+                    }
+                }
+                _ => invalid("graph update target is not a state node", errors),
+            }
+        }
         Instruction::Negate {
             destination: dst,
             value,
@@ -1833,6 +2137,7 @@ fn is_terminator(i: &Instruction) -> bool {
 fn instruction_operands(i: &Instruction) -> Vec<&Operand> {
     match i {
         Instruction::Move { source, .. }
+        | Instruction::GraphUpdate { value: source, .. }
         | Instruction::WriteLocal { value: source, .. }
         | Instruction::WriteGlobal { value: source, .. }
         | Instruction::Not { value: source, .. }
@@ -1864,6 +2169,166 @@ fn instruction_operands(i: &Instruction) -> Vec<&Operand> {
         Instruction::Return(Some(value)) => vec![value],
         _ => vec![],
     }
+}
+
+fn bytecode_pure_functions(module: &Module) -> HashSet<u32> {
+    let mut pure: HashSet<u32> = module
+        .functions
+        .iter()
+        .filter(|function| bytecode_function_has_no_direct_effects(function, module))
+        .map(|function| function.id)
+        .collect();
+    loop {
+        let impure: Vec<u32> = module
+            .functions
+            .iter()
+            .filter(|function| pure.contains(&function.id))
+            .filter(|function| {
+                function.code.iter().any(|located| {
+                    matches!(
+                        located.instruction,
+                        Instruction::Call { function: callee, .. }
+                            if !pure.contains(&callee)
+                    )
+                })
+            })
+            .map(|function| function.id)
+            .collect();
+        if impure.is_empty() {
+            return pure;
+        }
+        for function in impure {
+            pure.remove(&function);
+        }
+    }
+}
+
+fn bytecode_function_has_no_direct_effects(function: &Function, module: &Module) -> bool {
+    if !function.generics.is_empty()
+        || function
+            .params
+            .iter()
+            .map(|parameter| &parameter.ty)
+            .chain(function.locals.iter().map(|local| &local.ty))
+            .chain(std::iter::once(&function.return_type))
+            .chain(function.register_types.iter().filter_map(Option::as_ref))
+            .any(|ty| bytecode_type_contains_reference(ty, &module.types, &mut HashSet::new()))
+    {
+        return false;
+    }
+    for located in &function.code {
+        match &located.instruction {
+            Instruction::WriteGlobal { .. }
+            | Instruction::StoreThrough { .. }
+            | Instruction::GraphRead { .. }
+            | Instruction::GraphUpdate { .. }
+            | Instruction::CallBuiltin { .. }
+            | Instruction::BorrowPlace { .. }
+            | Instruction::Deref { .. } => return false,
+            Instruction::StorePlace { place, .. } if storage_place_local_root(place).is_none() => {
+                return false
+            }
+            _ => {}
+        }
+        if instruction_operands(&located.instruction).iter().any(|operand| {
+            matches!(operand, Operand::Global(index) if module.globals.get(*index as usize).is_some_and(|global| global.mutable))
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+fn bytecode_type_contains_reference(
+    ty: &Ty,
+    types: &[ir::TypeDecl],
+    seen: &mut HashSet<usize>,
+) -> bool {
+    match ty {
+        Ty::Ref { .. } => true,
+        Ty::List(inner) | Ty::Array(inner, _) | Ty::Range(inner) => {
+            bytecode_type_contains_reference(inner, types, seen)
+        }
+        Ty::Map(key, value) => {
+            bytecode_type_contains_reference(key, types, seen)
+                || bytecode_type_contains_reference(value, types, seen)
+        }
+        Ty::Named(id, arguments) => {
+            if arguments
+                .iter()
+                .any(|argument| bytecode_type_contains_reference(argument, types, seen))
+            {
+                return true;
+            }
+            if !seen.insert(*id) {
+                return false;
+            }
+            let found = types
+                .iter()
+                .find(|definition| definition.id == *id)
+                .is_some_and(|definition| {
+                    let members: Vec<&Ty> = match &definition.shape {
+                        crate::semantic::TypeShapeInfo::Struct(fields) => {
+                            fields.iter().map(|(_, field)| field).collect()
+                        }
+                        crate::semantic::TypeShapeInfo::Enum(variants) => {
+                            variants.iter().flat_map(|(_, fields)| fields).collect()
+                        }
+                    };
+                    members.iter().any(|member| {
+                        bytecode_type_contains_reference(
+                            &specialize_type(member, &definition.generics, arguments),
+                            types,
+                            seen,
+                        )
+                    })
+                });
+            seen.remove(id);
+            found
+        }
+        _ => false,
+    }
+}
+
+fn bytecode_graph_has_cycle(nodes: &HashMap<usize, &GraphNode>) -> bool {
+    let mut colors = HashMap::<usize, u8>::new();
+    for (&root, node) in nodes {
+        if node.kind != ir::GraphCellKind::Derived || colors.get(&root) == Some(&2) {
+            continue;
+        }
+        colors.insert(root, 1);
+        let mut stack = vec![(root, 0usize)];
+        while let Some((current, next)) = stack.last().copied() {
+            let Some(node) = nodes.get(&current) else {
+                stack.pop();
+                continue;
+            };
+            if next >= node.dependencies.len() {
+                colors.insert(current, 2);
+                stack.pop();
+                continue;
+            }
+            if let Some(frame) = stack.last_mut() {
+                frame.1 += 1;
+            }
+            let dependency = node.dependencies[next];
+            if !nodes
+                .get(&dependency)
+                .is_some_and(|dependency| dependency.kind == ir::GraphCellKind::Derived)
+            {
+                continue;
+            }
+            match colors.get(&dependency).copied().unwrap_or(0) {
+                0 => {
+                    colors.insert(dependency, 1);
+                    stack.push((dependency, 0));
+                }
+                1 => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn storage_place_operands(place: &StoragePlace) -> Vec<&Operand> {
@@ -1935,6 +2400,7 @@ fn bc_destination(i: &Instruction) -> Option<u32> {
         Instruction::LoadConstant { destination, .. }
         | Instruction::Move { destination, .. }
         | Instruction::ReadLocal { destination, .. }
+        | Instruction::GraphRead { destination, .. }
         | Instruction::Binary { destination, .. }
         | Instruction::Not { destination, .. }
         | Instruction::Negate { destination, .. }

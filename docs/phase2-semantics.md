@@ -46,7 +46,7 @@ Explicit casts do not exist yet.
 
 ## Scopes and names
 
-- Module-level functions, types, values and imports share one namespace and may
+- Module-level functions, types, ordinary values, graph cells and imports share one namespace and may
   be used before they are declared. Cyclic value definitions are rejected,
   including cycles through function calls.
 - A function's parameters and the top level of its body are one scope.
@@ -57,6 +57,30 @@ Explicit casts do not exist yet.
 
 Only `var` bindings, their fields and elements, and places behind `&mut` can be
 assigned or borrowed with `&mut`. Anything reached through `&` is read-only.
+
+## Relationship cells (Phase 6)
+
+`state name: Type = literal` declares VM-owned mutable source data. Change it only
+with `update name = expression`; ordinary assignment and borrowing do not expose
+graph cells as storage places. `derive name: Type depends (inputs) = expression`
+declares a read-only derived value whose explicit dependency list may be empty.
+Graph names are module-scoped and receive stable source-order IDs.
+
+A derived expression must read every graph cell through its declared dependency
+list. It may call user functions only when the compiler proves them pure and the
+IR and bytecode verifiers independently confirm that proof. Helpers cannot read
+graph cells or mutable ordinary globals, write, borrow, call builtins, or hide an
+impure callee; direct graph reads remain in the derive expression. The source
+checker also conservatively rejects all ordinary global reads, including
+immutable values, and helper assignment statements. State initializers
+must be literal constants. A source update evaluates its right-hand side first,
+commits the owned value, and invalidates all transitive derived dependents. Dirty
+derived values recompute synchronously and lazily on read; successful results are
+cached per VM, while failures leave the value dirty. Dependency traversal and
+normal bytecode execution share the VM fuel budget. The graph and cache persist
+for one VM instance and are isolated from other VMs. Automatic dependency
+tracking, observers, asynchronous work, and mutable projections are not
+implemented; see [Phase 6/7 limitations](phase6-rop.md).
 
 ## Inference
 

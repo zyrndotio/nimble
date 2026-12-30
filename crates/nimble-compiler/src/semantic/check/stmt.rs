@@ -2,13 +2,15 @@
 use super::Checker;
 use crate::ast::*;
 use crate::diagnostic::{Diagnostic, Span};
-use crate::semantic::symbols::{Local, LocalKind};
+use crate::semantic::symbols::{Global, Local, LocalKind};
 use crate::semantic::types::Ty;
+use crate::semantic::GraphNodeKind;
 
 impl Checker<'_> {
     pub(super) fn function(&mut self, index: usize, function: &Function) {
         let signature = &self.env.functions[index];
         self.generics = signature.generics.clone();
+        self.pure_candidate &= signature.generics.is_empty();
         self.result = (signature.result.clone(), function.return_type.is_some());
         self.function = function.name.name.clone();
         let params = signature.params.clone();
@@ -109,7 +111,45 @@ impl Checker<'_> {
                 self.declare(&b.name, kind, ty);
                 false
             }
+            Stmt::Update { name, value } => {
+                if !self.function.is_empty() {
+                    self.pure_candidate = false;
+                }
+                match self.env.globals.get(&name.name).copied() {
+                    Some(Global::GraphNode(index)) => {
+                        let node = &self.env.graph_nodes[index];
+                        if node.kind != GraphNodeKind::State {
+                            self.errors.push(
+                                Diagnostic::typing(
+                                    format!("cannot update derived cell `{}`", name.name),
+                                    name.span,
+                                )
+                                .help("updates may target only a `state` declaration"),
+                            );
+                            self.expr(value, None);
+                        } else {
+                            self.resolved_names
+                                .insert(name.span, super::ResolvedIdentifier::GraphNode(index));
+                            let expected = node.ty.clone().unwrap_or(Ty::Error);
+                            let found = self.expr(value, Some(&expected)).ty;
+                            self.require(&expected, &found, value.span, "state update");
+                        }
+                    }
+                    Some(_) => self.errors.push(
+                        Diagnostic::typing(
+                            format!("`{}` is not a state cell", name.name),
+                            name.span,
+                        )
+                        .help("update a graph-managed `state` declaration"),
+                    ),
+                    None => self.undefined("state cell", &name.name, name.span),
+                }
+                false
+            }
             Stmt::Assign { target, value } => {
+                if !self.function.is_empty() {
+                    self.pure_candidate = false;
+                }
                 self.assign(target, value);
                 false
             }

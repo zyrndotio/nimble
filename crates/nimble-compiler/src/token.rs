@@ -21,8 +21,12 @@ pub enum TokenKind {
     Const,
     Let,
     Var,
+    State,
+    Derive,
+    Depends,
     Fn,
     Give,
+    Update,
     Type,
     Enum,
     When,
@@ -78,8 +82,8 @@ pub struct Token {
 }
 
 pub const RESERVED: &[&str] = &[
-    "system", "state", "derive", "rule", "on", "emit", "event", "output", "run", "match", "async",
-    "await", "spawn", "unsafe",
+    "system", "rule", "on", "emit", "event", "output", "run", "match", "async", "await", "spawn",
+    "unsafe",
 ];
 
 pub fn keyword(word: &str) -> Option<TokenKind> {
@@ -91,8 +95,12 @@ pub fn keyword(word: &str) -> Option<TokenKind> {
         "const" => Const,
         "let" => Let,
         "var" => Var,
+        "state" => State,
+        "derive" => Derive,
+        "depends" => Depends,
         "fn" => Fn,
         "give" => Give,
+        "update" => Update,
         "type" => Type,
         "enum" => Enum,
         "when" => When,

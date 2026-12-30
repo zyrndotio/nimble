@@ -108,6 +108,14 @@ impl Parser<'_> {
                 name,
                 span: self.advance().span,
             }),
+            T::State | T::Derive | T::Depends | T::Update => {
+                let token = self.advance();
+                let name = self.source[token.span.start..token.span.end].to_owned();
+                Ok(Ident {
+                    name,
+                    span: token.span,
+                })
+            }
             _ => Err(self.error("a name")),
         }
     }
@@ -193,6 +201,8 @@ impl Parser<'_> {
                     | T::Const
                     | T::Let
                     | T::Var
+                    | T::State
+                    | T::Derive
                     | T::Public
                     | T::Private
                     | T::Use
@@ -264,13 +274,41 @@ impl Parser<'_> {
             T::Type => self.structure()?,
             T::Enum => self.enumeration()?,
             T::Let | T::Var | T::Const => ItemKind::Binding(self.binding()?),
-            _ => {
-                return Err(
-                    self.error("a declaration (`fn`, `type`, `enum`, `const`, `let` or `var`)")
-                )
-            }
+            T::State => ItemKind::State(self.state_decl()?),
+            T::Derive => ItemKind::Derive(self.derive_decl()?),
+            _ => return Err(self.error(
+                "a declaration (`fn`, `type`, `enum`, `const`, `let`, `var`, `state` or `derive`)",
+            )),
         };
         Ok(Item { public, kind })
+    }
+
+    fn state_decl(&mut self) -> Parse<State> {
+        self.advance();
+        let name = self.ident()?;
+        self.expect(T::Colon, "`:` and a type")?;
+        let ty = self.ty()?;
+        self.expect(T::Assign, "`=` and an initial value")?;
+        let value = self.expr()?;
+        Ok(State { name, ty, value })
+    }
+
+    fn derive_decl(&mut self) -> Parse<Derive> {
+        self.advance();
+        let name = self.ident()?;
+        self.expect(T::Colon, "`:` and a type")?;
+        let ty = self.ty()?;
+        self.expect(T::Depends, "`depends` and an explicit dependency list")?;
+        self.expect(T::LParen, "`(` after `depends`")?;
+        let dependencies = self.list(T::RParen, "`,` or `)`", Self::ident)?;
+        self.expect(T::Assign, "`=` and an expression")?;
+        let value = self.expr()?;
+        Ok(Derive {
+            name,
+            ty,
+            dependencies,
+            value,
+        })
     }
 
     fn generics(&mut self) -> Parse<Vec<Ident>> {
@@ -424,6 +462,23 @@ impl Parser<'_> {
         })
     }
 
+    fn update(&mut self) -> Parse<Stmt> {
+        self.advance();
+        let name = self.ident()?;
+        self.expect(T::Assign, "`=` after the state name")?;
+        Ok(Stmt::Update {
+            name,
+            value: self.expr()?,
+        })
+    }
+
+    fn starts_update_statement(&self) -> bool {
+        let Some(name) = self.tokens.get(self.pos + 1) else {
+            return false;
+        };
+        matches!(name.kind, T::Ident(_)) && !name.newline_before
+    }
+
     /// The expression in a `when`, `while` or `each` header.
     fn header(&mut self) -> Parse<Expr> {
         let saved = std::mem::replace(&mut self.no_struct, true);
@@ -455,6 +510,7 @@ impl Parser<'_> {
     fn statement(&mut self) -> Parse<Stmt> {
         Ok(match self.peek() {
             T::Let | T::Var | T::Const => Stmt::Binding(self.binding()?),
+            T::Update if self.starts_update_statement() => self.update()?,
             T::When => self.when()?,
             T::While => {
                 self.advance();
@@ -725,6 +781,10 @@ impl Parser<'_> {
             T::True => ExprKind::Bool(true),
             T::False => ExprKind::Bool(false),
             T::Ident(name) => ExprKind::Name(Ident { name, span }),
+            T::State | T::Derive | T::Depends | T::Update => ExprKind::Name(Ident {
+                name: self.source[span.start..span.end].to_owned(),
+                span,
+            }),
             T::Str(parts) => ExprKind::Str(self.string(parts)?),
             T::LParen => {
                 self.advance();

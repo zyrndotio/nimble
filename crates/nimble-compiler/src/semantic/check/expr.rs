@@ -176,10 +176,22 @@ impl Checker<'_> {
         }
         let what = match self.env.globals.get(&name.name) {
             Some(Global::Value(index)) => {
+                if !self.function.is_empty() {
+                    self.pure_candidate = false;
+                }
                 self.resolved_names
                     .insert(name.span, super::ResolvedIdentifier::Global(*index));
                 self.uses.push(Node::Value(*index));
                 let global = &self.env.values[*index];
+                if self.graph_dependencies.is_some() && global.kind == BindingKind::Var {
+                    self.type_error(
+                        format!(
+                            "derived expressions cannot read mutable global `{}`",
+                            name.name
+                        ),
+                        name.span,
+                    );
+                }
                 let place = match global.kind {
                     BindingKind::Var => Place::Mutable,
                     BindingKind::Let => {
@@ -191,6 +203,36 @@ impl Checker<'_> {
                 return Typed {
                     ty: global.ty.clone().unwrap_or(Ty::Error),
                     place,
+                };
+            }
+            Some(Global::GraphNode(index)) => {
+                if !self.function.is_empty() && self.graph_dependencies.is_none() {
+                    self.pure_candidate = false;
+                }
+                let node = &self.env.graph_nodes[*index];
+                self.resolved_names
+                    .insert(name.span, super::ResolvedIdentifier::GraphNode(*index));
+                if self
+                    .graph_dependencies
+                    .as_ref()
+                    .is_some_and(|dependencies| !dependencies.contains(index))
+                {
+                    self.errors.push(
+                        Diagnostic::typing(
+                            format!(
+                                "derived expression reads undeclared dependency `{}`",
+                                name.name
+                            ),
+                            name.span,
+                        )
+                        .help("add this graph cell to the `depends (...)` list"),
+                    );
+                }
+                return Typed {
+                    ty: node.ty.clone().unwrap_or(Ty::Error),
+                    place: Place::ReadOnly(
+                        "graph cells are not borrowable places; use `update` for state".to_string(),
+                    ),
                 };
             }
             Some(Global::Function(index)) => {
@@ -387,6 +429,18 @@ impl Checker<'_> {
     }
 
     fn unary(&mut self, op: UnaryOp, operand: &Expr, hint: Option<&Ty>, span: Span) -> Typed {
+        if matches!(op, UnaryOp::Borrow | UnaryOp::BorrowMut)
+            && !self.function.is_empty()
+            && self.graph_dependencies.is_none()
+        {
+            self.pure_candidate = false;
+        }
+        if self.graph_dependencies.is_some() && matches!(op, UnaryOp::Borrow | UnaryOp::BorrowMut) {
+            self.type_error("derived expressions cannot borrow storage", span);
+            let found = self.expr(operand, None).ty;
+            self.infer.poison(&found);
+            return error();
+        }
         match op {
             UnaryOp::Negate => {
                 // `-9223372036854775808` is valid although the literal alone is not.
@@ -734,6 +788,9 @@ impl Checker<'_> {
                         self.resolved_names
                             .insert(name.span, super::ResolvedIdentifier::Function(*index));
                         self.uses.push(Node::Function(*index));
+                        if self.graph_dependencies.is_some() {
+                            self.derived_calls.push((*index, span));
+                        }
                         let s = &env.functions[*index];
                         let callable = Callable {
                             name: name.name.clone(),
@@ -772,6 +829,12 @@ impl Checker<'_> {
                     if field.name != "write" {
                         self.unknown_member("function", &owner.name, field, ["write"].into_iter());
                         return self.abandon(args);
+                    }
+                    if !self.function.is_empty() {
+                        self.pure_candidate = false;
+                    }
+                    if self.graph_dependencies.is_some() {
+                        self.type_error("builtins are not allowed in derived expressions", span);
                     }
                     return self.write(type_args, args, span);
                 }

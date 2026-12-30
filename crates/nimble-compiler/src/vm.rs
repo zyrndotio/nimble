@@ -4,9 +4,9 @@ use crate::{
         self, Builtin, Constant, Function, Instruction, Module, Operand, Place, StoragePlace,
     },
     diagnostic::Span,
-    ir::BinOp,
+    ir::{BinOp, GraphCellKind},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -195,6 +195,9 @@ pub struct Vm<'m> {
     config: Config,
     fuel: u64,
     globals: Vec<Value>,
+    graph_values: Vec<Option<Value>>,
+    graph_dependents: Vec<Vec<usize>>,
+    graph_stack: Vec<usize>,
     output: String,
     function_indices: HashMap<u32, usize>,
     next_frame_id: u64,
@@ -219,11 +222,15 @@ impl<'m> Vm<'m> {
             config,
             fuel: config.fuel,
             globals: vec![Value::Unit; module.globals.len()],
+            graph_values: vec![None; module.graph_nodes.len()],
+            graph_dependents: vec![Vec::new(); module.graph_nodes.len()],
+            graph_stack: Vec::new(),
             output: String::new(),
             function_indices,
             next_frame_id: 1,
         };
         vm.initialize_globals()?;
+        vm.initialize_graph()?;
         Ok(vm)
     }
     pub fn output(&self) -> &str {
@@ -279,6 +286,137 @@ impl<'m> Vm<'m> {
             span: self.module.globals.iter().find(|_| true).map(|g| g.span),
         })
     }
+    fn initialize_graph(&mut self) -> Result<(), RuntimeError> {
+        for node in &self.module.graph_nodes {
+            if node.kind == GraphCellKind::State {
+                let value = node
+                    .initializer
+                    .as_ref()
+                    .map(constant_value)
+                    .ok_or_else(|| {
+                        self.error("state graph node has no initializer", Some(node.span))
+                    })?;
+                let Some(slot) = self.graph_values.get_mut(node.id) else {
+                    return Err(RuntimeError {
+                        message: "state graph node ID is out of range".into(),
+                        span: Some(node.span),
+                    });
+                };
+                *slot = Some(value);
+            }
+            for dependency in &node.dependencies {
+                let Some(dependents) = self.graph_dependents.get_mut(*dependency) else {
+                    return Err(RuntimeError {
+                        message: "graph dependency ID is out of range".into(),
+                        span: Some(node.span),
+                    });
+                };
+                dependents.push(node.id);
+            }
+        }
+        for dependents in &mut self.graph_dependents {
+            dependents.sort_unstable();
+        }
+        Ok(())
+    }
+    fn read_graph(&mut self, node_id: usize, span: Option<Span>) -> Result<Value, RuntimeError> {
+        if let Some(value) = self.graph_values.get(node_id).and_then(Clone::clone) {
+            return Ok(value);
+        }
+        let node = self
+            .module
+            .graph_nodes
+            .get(node_id)
+            .ok_or_else(|| self.error(format!("unknown graph node {node_id}"), span))?;
+        if node.id != node_id {
+            return Err(self.error("graph node ID does not match its slot", span));
+        }
+        let compute = node
+            .compute
+            .ok_or_else(|| self.error("state graph node has no initialized value", span))?;
+        if let Some(cycle_start) = self
+            .graph_stack
+            .iter()
+            .position(|active| *active == node_id)
+        {
+            let mut path: Vec<String> = self.graph_stack[cycle_start..]
+                .iter()
+                .map(|id| {
+                    self.module
+                        .graph_nodes
+                        .get(*id)
+                        .map(|node| node.name.clone())
+                        .unwrap_or_else(|| format!("#{id}"))
+                })
+                .collect();
+            path.push(node.name.clone());
+            return Err(self.error(
+                format!("derived graph cycle detected: {}", path.join(" -> ")),
+                span,
+            ));
+        }
+        self.graph_stack.push(node_id);
+        let result = self.execute(compute, Vec::new());
+        self.graph_stack.pop();
+        let value = result?;
+        let Some(slot) = self.graph_values.get_mut(node_id) else {
+            return Err(self.error("graph node cache slot is out of range", span));
+        };
+        *slot = Some(value.clone());
+        Ok(value)
+    }
+    fn update_graph(
+        &mut self,
+        node_id: usize,
+        value: Value,
+        span: Option<Span>,
+    ) -> Result<(), RuntimeError> {
+        let node = self
+            .module
+            .graph_nodes
+            .get(node_id)
+            .ok_or_else(|| self.error(format!("unknown graph node {node_id}"), span))?;
+        if node.kind != GraphCellKind::State {
+            return Err(self.error("graph update target is not a state node", span));
+        }
+
+        // Compute the full invalidation set before mutating graph state. If traversal
+        // runs out of fuel, the source value and all cached values remain unchanged.
+        let mut queue: VecDeque<usize> = self.graph_dependents[node_id].iter().copied().collect();
+        let mut visited = vec![false; self.graph_values.len()];
+        visited[node_id] = true;
+        let mut invalidated = Vec::new();
+        while let Some(dependent) = queue.pop_front() {
+            if self.fuel == 0 {
+                return Err(self.error("execution fuel exhausted during graph invalidation", span));
+            }
+            self.fuel -= 1;
+            let Some(was_visited) = visited.get(dependent).copied() else {
+                return Err(self.error("graph dependent ID is out of range", span));
+            };
+            if was_visited {
+                continue;
+            }
+            visited[dependent] = true;
+            let dependent_node = self
+                .module
+                .graph_nodes
+                .get(dependent)
+                .ok_or_else(|| self.error("graph dependent ID is out of range", span))?;
+            if dependent_node.kind == GraphCellKind::Derived {
+                invalidated.push(dependent);
+                queue.extend(self.graph_dependents[dependent].iter().copied());
+            }
+        }
+        let Some(source) = self.graph_values.get_mut(node_id) else {
+            return Err(self.error("graph source slot is out of range", span));
+        };
+        *source = Some(value);
+        for dependent in invalidated {
+            self.graph_values[dependent] = None;
+        }
+        Ok(())
+    }
     fn execute(&mut self, function_id: u32, args: Vec<Value>) -> Result<Value, RuntimeError> {
         let function = self.function(function_id, None)?.clone();
         let mut frames = vec![self.new_frame(&function, args, None, None)?];
@@ -327,6 +465,17 @@ impl<'m> Vm<'m> {
                         .and_then(Clone::clone)
                         .ok_or_else(|| self.error("read of uninitialized local", span))?;
                     self.set_register(&mut frames[frame_index], destination, value, span)?;
+                }
+                Instruction::GraphRead {
+                    destination,
+                    node_id,
+                } => {
+                    let value = self.read_graph(node_id, span)?;
+                    self.set_register(&mut frames[frame_index], destination, value, span)?;
+                }
+                Instruction::GraphUpdate { node_id, value } => {
+                    let value = self.read(&value, &frames[frame_index], span)?;
+                    self.update_graph(node_id, value, span)?;
                 }
                 Instruction::WriteLocal { local, value } => {
                     let value = self.read(&value, &frames[frame_index], span)?;
@@ -973,6 +1122,16 @@ impl<'m> Vm<'m> {
         }
     }
 }
+fn constant_value(constant: &Constant) -> Value {
+    match constant {
+        Constant::Unit => Value::Unit,
+        Constant::Boolean(value) => Value::Boolean(*value),
+        Constant::Integer(value) => Value::Integer(*value),
+        Constant::Float(value) => Value::Float(*value),
+        Constant::Character(value) => Value::Character(*value),
+        Constant::Text(value) => Value::Text(value.clone()),
+    }
+}
 fn binary(op: BinOp, left: Value, right: Value, span: Option<Span>) -> Result<Value, RuntimeError> {
     let err = |msg: &str| RuntimeError {
         message: msg.into(),
@@ -1052,4 +1211,88 @@ fn binary(op: BinOp, left: Value, right: Value, span: Option<Span>) -> Result<Va
         }
     };
     Ok(result)
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use super::{Config, Value, Vm};
+    use crate::compile_bytecode;
+
+    const GRAPH_SOURCE: &str = r#"module graph
+state source: Integer = 1
+derive first: Integer depends (source) = source + 1
+derive chain: Integer depends (first) = first + 1
+derive sibling: Integer depends (source) = source * 2
+derive combined: Integer depends (chain, sibling) = chain + sibling
+fn main() {}
+"#;
+
+    #[test]
+    fn derived_values_cache_and_updates_invalidate_all_transitive_dependents() {
+        let module = compile_bytecode(GRAPH_SOURCE).unwrap();
+        let mut vm = Vm::new(&module, Config::default()).unwrap();
+        assert_eq!(vm.read_graph(2, None).unwrap(), Value::Integer(3));
+        let fuel_after_first_read = vm.fuel;
+        assert_eq!(vm.read_graph(2, None).unwrap(), Value::Integer(3));
+        assert_eq!(
+            vm.fuel, fuel_after_first_read,
+            "a cache hit must not execute compute bytecode"
+        );
+        assert_eq!(vm.read_graph(3, None).unwrap(), Value::Integer(2));
+        assert_eq!(vm.read_graph(4, None).unwrap(), Value::Integer(5));
+
+        vm.update_graph(0, Value::Integer(5), None).unwrap();
+        assert_eq!(vm.graph_values[0], Some(Value::Integer(5)));
+        assert!(vm.graph_values[1..].iter().all(Option::is_none));
+        assert_eq!(vm.read_graph(4, None).unwrap(), Value::Integer(17));
+        assert_eq!(vm.read_graph(2, None).unwrap(), Value::Integer(7));
+        assert_eq!(vm.read_graph(3, None).unwrap(), Value::Integer(10));
+    }
+
+    #[test]
+    fn graph_state_and_caches_are_isolated_per_vm_instance() {
+        let module = compile_bytecode(GRAPH_SOURCE).unwrap();
+        let mut first = Vm::new(&module, Config::default()).unwrap();
+        let mut second = Vm::new(&module, Config::default()).unwrap();
+        first.update_graph(0, Value::Integer(9), None).unwrap();
+        assert_eq!(first.read_graph(2, None).unwrap(), Value::Integer(11));
+        assert_eq!(second.read_graph(2, None).unwrap(), Value::Integer(3));
+    }
+
+    #[test]
+    fn failed_recomputation_stays_dirty_and_can_succeed_after_update() {
+        let source = "module recovery\nstate divisor: Integer = 0\nderive quotient: Integer depends (divisor) = 10 / divisor\nfn main() {}";
+        let module = compile_bytecode(source).unwrap();
+        let mut vm = Vm::new(&module, Config::default()).unwrap();
+        let error = vm.read_graph(1, None).unwrap_err();
+        assert!(error.message.contains("division by zero"));
+        assert!(vm.graph_values[1].is_none());
+        vm.update_graph(0, Value::Integer(2), None).unwrap();
+        assert_eq!(vm.read_graph(1, None).unwrap(), Value::Integer(5));
+    }
+
+    #[test]
+    fn graph_invalidation_fuel_exhaustion_does_not_commit_any_cache_or_source_change() {
+        let module = compile_bytecode(GRAPH_SOURCE).unwrap();
+        let mut vm = Vm::new(&module, Config::default()).unwrap();
+        assert_eq!(vm.read_graph(4, None).unwrap(), Value::Integer(5));
+        let prior_graph = vm.graph_values.clone();
+        vm.fuel = 1;
+        let error = vm.update_graph(0, Value::Integer(100), None).unwrap_err();
+        assert!(error.message.contains("fuel exhausted"));
+        assert_eq!(vm.graph_values, prior_graph);
+    }
+
+    #[test]
+    fn runtime_cycle_guard_reports_a_path_instead_of_recursing() {
+        let module = compile_bytecode(GRAPH_SOURCE).unwrap();
+        let mut vm = Vm::new(&module, Config::default()).unwrap();
+        vm.graph_stack.push(2);
+        let error = vm.read_graph(2, None).unwrap_err();
+        assert!(
+            error.message.contains("chain -> chain"),
+            "{}",
+            error.message
+        );
+    }
 }

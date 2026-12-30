@@ -23,7 +23,12 @@ pub fn check_program(
 ) {
     let (values, mut expression_types, mut resolved_names) =
         globals::check_globals(program, env, errors);
+    let (graph_expression_types, graph_resolved_names, graph_calls) =
+        globals::check_graph_nodes(program, env, errors);
+    expression_types.extend(graph_expression_types);
+    resolved_names.extend(graph_resolved_names);
     let mut bodies = Vec::new();
+    let mut function_purity = Vec::new();
     let functions = program.items.iter().filter_map(|item| match &item.kind {
         ItemKind::Function(f) => Some(f),
         _ => None,
@@ -33,10 +38,54 @@ pub fn check_program(
         checker.function(index, function);
         expression_types.extend(checker.resolved_expression_types());
         resolved_names.extend(checker.resolved_names().iter().map(|(k, v)| (*k, *v)));
+        function_purity.push(checker.purity_facts());
         bodies.push(checker.uses);
+    }
+    let pure_functions = transitive_pure_functions(&function_purity);
+    for (callee, span) in graph_calls {
+        if !pure_functions.contains(&callee) {
+            let name = env
+                .globals
+                .iter()
+                .find_map(|(name, global)| match global {
+                    super::symbols::Global::Function(index) if *index == callee => {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                })
+                .unwrap_or("<unknown>");
+            errors.push(
+                Diagnostic::typing(
+                    format!("derived expression calls function `{name}` that is not proven pure"),
+                    span,
+                )
+                .help("use a function without mutation, global or graph access, borrowing, or I/O"),
+            );
+        }
     }
     globals::check_cycles_through_functions(program, &values, &bodies, errors);
     (expression_types, resolved_names)
+}
+
+fn transitive_pure_functions(facts: &[(bool, Vec<usize>)]) -> HashSet<usize> {
+    let mut pure: HashSet<usize> = facts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (directly_pure, _))| directly_pure.then_some(index))
+        .collect();
+    loop {
+        let impure: Vec<usize> = pure
+            .iter()
+            .copied()
+            .filter(|index| facts[*index].1.iter().any(|callee| !pure.contains(callee)))
+            .collect();
+        if impure.is_empty() {
+            return pure;
+        }
+        for index in impure {
+            pure.remove(&index);
+        }
+    }
 }
 
 /// A module-level value or function, as a node in the reference graph.
@@ -51,6 +100,7 @@ pub enum ResolvedIdentifier {
     Local(Span),
     Function(usize),
     Global(usize),
+    GraphNode(usize),
     Type(usize),
     Module,
 }
@@ -74,6 +124,12 @@ struct Checker<'a> {
     depth: usize,
     /// Module-level values and functions referred to.
     uses: Vec<Node>,
+    /// Explicit dependency IDs when checking a derived expression.
+    graph_dependencies: Option<HashSet<usize>>,
+    /// Conservative source-level eligibility for a derived helper call.
+    pure_candidate: bool,
+    /// User functions directly called by derived expressions, with call spans.
+    derived_calls: Vec<(usize, Span)>,
     expression_types: Vec<(Span, Ty)>,
     resolved_names: std::collections::HashMap<Span, ResolvedIdentifier>,
 }
@@ -92,6 +148,9 @@ impl<'a> Checker<'a> {
             pending: Vec::new(),
             depth: 0,
             uses: Vec::new(),
+            graph_dependencies: None,
+            pure_candidate: true,
+            derived_calls: Vec::new(),
             expression_types: Vec::new(),
             resolved_names: std::collections::HashMap::new(),
         }
@@ -110,6 +169,22 @@ impl<'a> Checker<'a> {
 
     pub(super) fn resolved_names(&self) -> &std::collections::HashMap<Span, ResolvedIdentifier> {
         &self.resolved_names
+    }
+
+    pub(super) fn purity_facts(&self) -> (bool, Vec<usize>) {
+        let calls = self
+            .uses
+            .iter()
+            .filter_map(|node| match node {
+                Node::Function(index) => Some(*index),
+                Node::Value(_) => None,
+            })
+            .collect();
+        (self.pure_candidate && self.generics.is_empty(), calls)
+    }
+
+    pub(super) fn derived_calls(&self) -> &[(usize, Span)] {
+        &self.derived_calls
     }
 
     fn type_error(&mut self, message: impl Into<String>, span: Span) {

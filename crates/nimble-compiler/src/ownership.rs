@@ -286,6 +286,12 @@ impl FunctionChecker<'_> {
                 self.scopes.last_mut().unwrap().push(binding.name.span);
                 false
             }
+            Stmt::Update { value, .. } => {
+                // Graph storage owns the transferred value; only the ordinary
+                // expression on the right participates in local move/loan rules.
+                self.expr(value, state);
+                false
+            }
             Stmt::Assign { target, value } => {
                 let evaluated = self.expr(value, state);
                 match &target.kind {
@@ -1633,6 +1639,7 @@ fn states_equivalent(left: &State, right: &State) -> bool {
 fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
         Stmt::Binding(binding) => binding.name.span,
+        Stmt::Update { name, .. } => name.span,
         Stmt::Assign { target, .. } => target.span,
         Stmt::Give(_, span) => *span,
         Stmt::When { condition, .. } | Stmt::While { condition, .. } => condition.span,
@@ -1693,6 +1700,11 @@ fn live_statement(
                 live.remove(&binding.name.span);
             }
             add_reference_uses(&binding.value, info, &mut live);
+            live
+        }
+        Stmt::Update { value, .. } => {
+            let mut live = live_out.clone();
+            add_reference_uses(value, info, &mut live);
             live
         }
         Stmt::Assign { target, value } => {
@@ -1885,7 +1897,11 @@ fn definitely_terminates(statement: &Stmt) -> bool {
             definitely_terminates_block(then) && definitely_terminates_block(otherwise)
         }),
         Stmt::While { condition, .. } => matches!(condition.kind, ExprKind::Bool(true)),
-        Stmt::Binding(_) | Stmt::Assign { .. } | Stmt::Each { .. } | Stmt::Expr(_) => false,
+        Stmt::Binding(_)
+        | Stmt::Update { .. }
+        | Stmt::Assign { .. }
+        | Stmt::Each { .. }
+        | Stmt::Expr(_) => false,
     }
 }
 
