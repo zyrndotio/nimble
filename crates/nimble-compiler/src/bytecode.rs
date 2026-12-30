@@ -1773,7 +1773,16 @@ fn verify_operation_types(
             destination: dst,
             elements,
         } => {
-            let Some(element_ty) = destination(*dst).and_then(|ty| match ty {
+            let result_ty = destination(*dst);
+            if let Some(Ty::Array(_, declared_length)) = &result_ty {
+                if u64::try_from(elements.len()).ok() != Some(*declared_length) {
+                    invalid(
+                        "array construction length does not match its declared size",
+                        errors,
+                    );
+                }
+            }
+            let Some(element_ty) = result_ty.and_then(|ty| match ty {
                 Ty::List(inner) | Ty::Array(inner, _) => Some(*inner),
                 _ => None,
             }) else {

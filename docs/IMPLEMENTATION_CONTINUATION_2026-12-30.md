@@ -34,3 +34,15 @@ These limits constrain console output and active frame-slot vector counts only. 
 3. Build a conformance map and cross-pipeline tests for each advertised syntax feature from parser through VM.
 4. Implement and test multi-file module loading before introducing manifests or package-management commands.
 5. Obtain the project owner's license decision before adding license metadata or preparing a public distribution.
+
+## Source-audit follow-up — bytecode fixed-array invariant
+
+The bytecode verifier previously checked the element types of `MakeList` instructions used to produce `Array<T, N>`, but did not check that the number of elements equaled `N`. Because bytecode modules are public input to `bytecode::validate` and `Vm::new` validates before execution, malformed bytecode could construct an array whose runtime length contradicted its declared type. `verify_operation_types` now compares the encoded element count with the declared fixed length and reports a validation diagnostic on either underflow or overflow.
+
+Regression coverage is in `crates/nimble-compiler/tests/phase4.rs::bytecode_verifier_rejects_fixed_array_construction_with_wrong_length`: a valid two-element array passes, while modified bytecode with one or three elements is rejected. No dependency or language syntax changed.
+
+Verification after this change: `cargo fmt --all -- --check`, `cargo test --workspace` (134 tests), and `cargo clippy --workspace --all-targets -- -D warnings` passed. All 18 examples retained their expected check result (12 accepted, six intentional negative examples rejected); VM runs printed `Hello, Nimble!`, `2244`, and `79` for hello, ROP, and ROP-helper examples.
+
+## Remaining source-audit priorities
+
+The broader audit is scoped rather than exhaustive. Next bounded fixes should address the public parser's panic on empty/EOF-less token vectors; the confirmed IR terminator operand definite-initialization gap; and the ownership summary mismatch for unreachable `give` statements inside statically false loops. Also prioritize bytecode struct-field uniqueness and function parameter/local/return metadata validation, and interpolation scanning across quoted characters/comments. The VM's deeply nested acyclic derived-graph reads need a stack-safety/resource analysis. Keep the intended empty-enum and postfix-`?` policies explicit rather than silently changing them. ROP dependency lookup and purity fixed-point scaling, minimum Rust version/CI coverage, fuzzing, and broader heap/input limits remain separate debt; none was resolved by this verifier fix.

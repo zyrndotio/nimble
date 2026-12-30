@@ -308,6 +308,42 @@ fn array_assignment_works_and_map_assignment_is_rejected() {
 }
 
 #[test]
+fn bytecode_verifier_rejects_fixed_array_construction_with_wrong_length() {
+    let source = "module fixed_array_length\nfn main() { let values: Array<Integer, 2> = [3, 4] }";
+    let valid = compile_bytecode(source).unwrap();
+    assert!(bytecode::validate(&valid).is_empty());
+
+    let mut too_short = valid.clone();
+    let elements = too_short.functions[0]
+        .code
+        .iter_mut()
+        .find_map(|located| match &mut located.instruction {
+            bytecode::Instruction::MakeList { elements, .. } => Some(elements),
+            _ => None,
+        })
+        .unwrap();
+    elements.pop();
+    assert!(bytecode::validate(&too_short)
+        .iter()
+        .any(|diagnostic| diagnostic.message.contains("array construction length")));
+
+    let mut too_long = valid;
+    let elements = too_long.functions[0]
+        .code
+        .iter_mut()
+        .find_map(|located| match &mut located.instruction {
+            bytecode::Instruction::MakeList { elements, .. } => Some(elements),
+            _ => None,
+        })
+        .unwrap();
+    let duplicate = elements[0].clone();
+    elements.push(duplicate);
+    assert!(bytecode::validate(&too_long)
+        .iter()
+        .any(|diagnostic| diagnostic.message.contains("array construction length")));
+}
+
+#[test]
 fn bytecode_verifier_rejects_invalid_projected_stores() {
     let mut module = compile_bytecode(
         "module invalid_store\nfn main() { var values: List<Integer> = [1]\nvalues[0] = 2 }",
