@@ -179,6 +179,8 @@ pub struct Config {
     pub max_call_depth: usize,
     /// Maximum UTF-8 bytes accumulated by `console.write` during VM execution.
     pub max_output_bytes: usize,
+    /// Maximum live register, local, and parameter slots across active frames.
+    pub max_total_frame_slots: usize,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -186,6 +188,7 @@ impl Default for Config {
             fuel: 1_000_000,
             max_call_depth: 1024,
             max_output_bytes: 1_048_576,
+            max_total_frame_slots: 1_048_576,
         }
     }
 }
@@ -208,6 +211,7 @@ struct Frame {
     params: Vec<Value>,
     id: u64,
     return_destination: Option<u32>,
+    slot_count: usize,
 }
 #[derive(Debug)]
 enum StorageRoot {
@@ -231,6 +235,7 @@ pub struct Vm<'m> {
     output: String,
     function_indices: HashMap<u32, usize>,
     next_frame_id: u64,
+    active_frame_slots: usize,
 }
 impl<'m> Vm<'m> {
     pub fn new(module: &'m Module, config: Config) -> Result<Self, RuntimeError> {
@@ -258,6 +263,7 @@ impl<'m> Vm<'m> {
             output: String::new(),
             function_indices,
             next_frame_id: 1,
+            active_frame_slots: 0,
         };
         vm.initialize_globals()?;
         vm.initialize_graph()?;
@@ -448,8 +454,17 @@ impl<'m> Vm<'m> {
         Ok(())
     }
     fn execute(&mut self, function_id: u32, args: Vec<Value>) -> Result<Value, RuntimeError> {
+        let starting_slots = self.active_frame_slots;
+        let result = self.execute_inner(function_id, args);
+        self.active_frame_slots = starting_slots;
+        result
+    }
+    fn execute_inner(&mut self, function_id: u32, args: Vec<Value>) -> Result<Value, RuntimeError> {
         let function = self.function(function_id, None)?.clone();
-        let mut frames = vec![self.new_frame(&function, args, None, None)?];
+        let frame_slots = self.function_slot_count(&function)?;
+        self.reserve_frame_slots(frame_slots, Some(function.span))?;
+        let first_frame = self.new_frame(&function, args, None, None)?;
+        let mut frames = vec![first_frame];
         loop {
             if frames.len() > self.config.max_call_depth {
                 return Err(self.error("call depth limit exceeded", self.current_span(&frames)));
@@ -616,14 +631,16 @@ impl<'m> Vm<'m> {
                     function,
                     args,
                 } => {
-                    let args = args
-                        .iter()
-                        .map(|a| self.read(a, &frames[frame_index], span))
-                        .collect::<Result<Vec<_>, _>>()?;
                     let callee = self.function(function, span)?.clone();
                     if frames.len() >= self.config.max_call_depth {
                         return Err(self.error("call depth limit exceeded", span));
                     }
+                    let callee_slots = self.function_slot_count(&callee)?;
+                    self.reserve_frame_slots(callee_slots, span)?;
+                    let args = args
+                        .iter()
+                        .map(|a| self.read(a, &frames[frame_index], span))
+                        .collect::<Result<Vec<_>, _>>()?;
                     let frame = self.new_frame(
                         &callee,
                         args,
@@ -900,6 +917,10 @@ impl<'m> Vm<'m> {
                         Value::Unit
                     };
                     let frame = frames.pop().expect("active frame exists");
+                    self.active_frame_slots = self
+                        .active_frame_slots
+                        .checked_sub(frame.slot_count)
+                        .expect("active frame slot accounting remains balanced");
                     if let Some(parent) = frames.last_mut() {
                         if let Some(dst) = frame.return_destination {
                             self.set_register(parent, dst, result, span)?;
@@ -925,6 +946,35 @@ impl<'m> Vm<'m> {
             .and_then(|i| self.module.functions.get(*i))
             .ok_or_else(|| self.error(format!("unknown function id {id}"), span))
     }
+    fn function_slot_count(&self, function: &Function) -> Result<usize, RuntimeError> {
+        function
+            .register_types
+            .len()
+            .checked_add(function.locals.len())
+            .and_then(|slots| slots.checked_add(function.params.len()))
+            .ok_or_else(|| self.error("function frame slot count overflow", Some(function.span)))
+    }
+    fn reserve_frame_slots(
+        &mut self,
+        additional: usize,
+        span: Option<Span>,
+    ) -> Result<(), RuntimeError> {
+        let total = self
+            .active_frame_slots
+            .checked_add(additional)
+            .filter(|total| *total <= self.config.max_total_frame_slots)
+            .ok_or_else(|| {
+                self.error(
+                    format!(
+                        "total active frame slot limit exceeded ({} slots)",
+                        self.config.max_total_frame_slots
+                    ),
+                    span,
+                )
+            })?;
+        self.active_frame_slots = total;
+        Ok(())
+    }
     fn new_frame(
         &mut self,
         function: &Function,
@@ -932,6 +982,16 @@ impl<'m> Vm<'m> {
         return_destination: Option<u32>,
         _parent: Option<u64>,
     ) -> Result<Frame, RuntimeError> {
+        let slot_count = self.function_slot_count(function)?;
+        if slot_count > self.config.max_total_frame_slots {
+            return Err(self.error(
+                format!(
+                    "total active frame slot limit exceeded ({} slots)",
+                    self.config.max_total_frame_slots
+                ),
+                Some(function.span),
+            ));
+        }
         if args.len() != function.params.len() {
             return Err(self.error(
                 format!(
@@ -953,6 +1013,7 @@ impl<'m> Vm<'m> {
             params: args,
             id,
             return_destination,
+            slot_count,
         })
     }
     fn set_register(

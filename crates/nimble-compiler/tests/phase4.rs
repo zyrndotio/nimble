@@ -101,6 +101,7 @@ fn vm_reports_runtime_errors_and_execution_limits() {
             fuel: 20,
             max_call_depth: 20,
             max_output_bytes: Config::default().max_output_bytes,
+            max_total_frame_slots: Config::default().max_total_frame_slots,
         },
     )
     .unwrap();
@@ -167,6 +168,72 @@ fn vm_output_limit_counts_utf8_bytes() {
         .message
         .contains("output byte limit exceeded"));
     assert!(vm.output().is_empty());
+}
+
+#[test]
+fn vm_enforces_total_live_frame_slot_budget() {
+    let single_frame =
+        compile_bytecode("module frame_slot_limit\nfn main() { let first = 1\nlet second = 2 }")
+            .unwrap();
+    let main = single_frame
+        .functions
+        .iter()
+        .find(|function| function.name == "main")
+        .unwrap();
+    let main_slots = main.register_types.len() + main.locals.len() + main.params.len();
+    assert!(main_slots > 0);
+
+    let mut exact = Vm::new(
+        &single_frame,
+        Config {
+            max_total_frame_slots: main_slots,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    exact.run_main().unwrap();
+
+    let mut too_small = Vm::new(
+        &single_frame,
+        Config {
+            max_total_frame_slots: main_slots - 1,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let error = too_small.run_main().unwrap_err();
+    assert!(error.message.contains("active frame slot limit exceeded"));
+    assert!(error.span.is_some());
+
+    let nested = compile_bytecode(
+        "module nested_frame_slot_limit\nfn helper(value: Integer) { let copy = value }\nfn main() { helper(1) }",
+    )
+    .unwrap();
+    let slots = |name: &str| {
+        let function = nested
+            .functions
+            .iter()
+            .find(|function| function.name == name)
+            .unwrap();
+        function.register_types.len() + function.locals.len() + function.params.len()
+    };
+    let main_slots = slots("main");
+    let helper_slots = slots("helper");
+    let total_nested_slots = main_slots + helper_slots;
+    let limit = main_slots.max(helper_slots);
+    assert!(total_nested_slots > limit);
+
+    let mut vm = Vm::new(
+        &nested,
+        Config {
+            max_total_frame_slots: limit,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let error = vm.run_main().unwrap_err();
+    assert!(error.message.contains("active frame slot limit exceeded"));
+    assert!(error.span.is_some());
 }
 
 #[test]
