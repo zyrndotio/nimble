@@ -2512,6 +2512,18 @@ pub fn lower(
     }
 }
 
+fn lower_minimum_integer_literal(expr: &ast::Expr) -> Option<Operand> {
+    let ast::ExprKind::Unary {
+        op: ast::UnaryOp::Negate,
+        operand,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    matches!(&operand.kind, ast::ExprKind::Int(n) if *n == (1_u64 << 63))
+        .then_some(Operand::Constant(Constant::Integer(i64::MIN)))
+}
+
 fn lower_constant(expr: &ast::Expr) -> Option<Operand> {
     match &expr.kind {
         ast::ExprKind::Int(n) => i64::try_from(*n)
@@ -3010,6 +3022,9 @@ impl<'a, 'e> Lower<'a, 'e> {
         }
     }
     fn expr_raw(&mut self, e: &ast::Expr) -> (Operand, Ty) {
+        if let Some(minimum) = lower_minimum_integer_literal(e) {
+            return (minimum, Ty::Integer);
+        }
         let ty = match &e.kind {
             ast::ExprKind::Int(n) => {
                 let c = Constant::Integer(*n as i64);

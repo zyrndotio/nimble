@@ -111,6 +111,33 @@ fn vm_reports_runtime_errors_and_execution_limits() {
 }
 
 #[test]
+fn vm_executes_the_minimum_signed_integer_literal() {
+    let local = "module minimum_local\nuse standard.console\nfn main() { console.write(-9223372036854775808) }\n";
+    assert_eq!(execute(local).0, "-9223372036854775808");
+}
+
+#[test]
+fn vm_reports_checked_integer_overflow_for_every_integer_operator() {
+    for (expression, expected) in [
+        ("9223372036854775807 + 1", "integer addition overflow"),
+        ("-9223372036854775808 - 1", "integer subtraction overflow"),
+        ("9223372036854775807 * 2", "integer multiplication overflow"),
+        ("-9223372036854775808 / -1", "integer division overflow"),
+        ("-9223372036854775808 % -1", "integer remainder overflow"),
+        ("-(-9223372036854775808)", "integer negation overflow"),
+    ] {
+        let source = format!(
+            "module overflow\nuse standard.console\nfn main() {{ let result = {expression}\nconsole.write(result) }}\n"
+        );
+        let module = compile_bytecode(&source).unwrap();
+        let mut vm = Vm::new(&module, Config::default()).unwrap();
+        let error = vm.run_main().unwrap_err();
+        assert!(error.message.contains(expected), "{expression}: {error:?}");
+        assert!(error.span.is_some(), "{expression}: {error:?}");
+    }
+}
+
+#[test]
 fn vm_executes_structs_enums_and_collections_when_supported() {
     let source = include_str!("../../../examples/ir.nimble");
     let (output, _) = execute(source);

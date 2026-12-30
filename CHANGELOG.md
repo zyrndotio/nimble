@@ -15,6 +15,10 @@ All notable Nimble changes are recorded here. There are no published releases ye
 
 - Completed Phase 5.4 ownership analysis for `each` loop back edges, zero-iteration paths, and projected global borrow rejection; the 32-test ownership suite passes.
 
+### Fixed
+
+- Corrected IR lowering of the valid minimum signed 64-bit integer literal so it is represented directly instead of triggering a runtime negation overflow. Added regression coverage for the minimum literal and overflow behavior of all signed integer arithmetic operators.
+
 ### Known limitations
 
 - Nimble project/package management, multi-file module loading, a broad standard library, FFI, native code generation, installers, and non-Linux platform CI are not implemented or verified. See [the project audit](docs/NIMBLE_PROJECT_AUDIT.md).
