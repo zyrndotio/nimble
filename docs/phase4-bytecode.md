@@ -44,16 +44,20 @@ The VM uses a dispatch loop over verified bytecode. Each call frame owns its
 register slots, locals, parameters, current PC, and return destination. Calls
 push frames; returns pop them and transfer the result into the caller. Recursive
 calls are supported. Configurable instruction fuel and maximum call depth bound
-execution. Runtime errors propagate as values and include source locations when
-available.
+execution. `Config::max_output_bytes` bounds total UTF-8 bytes appended by
+`console.write` across a VM instance (default: 1 MiB). A write that would exceed
+the remaining budget fails with a source-located runtime error and does not
+append a partial value. Runtime errors include source locations when available.
 
 Runtime values include unit, booleans, integers, floats, characters, text,
 structs, enum variants, lists, maps, ranges, and frame-scoped references.
 Aggregate values are currently owned Rust values and are cloned in operations
 that copy a value. This is an initial execution model only: it does not enforce
 Nimble ownership or borrowing rules. References cannot safely outlive their
-frame. `console.write` appends display text to VM output; the CLI writes that
-output to stdout.
+frame. `console.write` appends display text to VM output subject to the configured
+output budget; the CLI writes that output to stdout after successful execution.
+This limit bounds console output and formatting growth, not VM heap use, source
+size, or all host work, so the VM is not a general-purpose sandbox.
 
 ## Supported examples
 

@@ -6,6 +6,7 @@ All notable Nimble changes are recorded here. There are no published releases ye
 
 ### Added
 
+- Added a configurable VM console-output byte limit (default 1 MiB); rejected writes produce a source-located runtime error without appending partial output.
 - Added module-level `state` and `derive` declarations, explicit dependency lists, lazy derived-value caching, and transitive invalidation through `update`.
 - Added verified calls from derived computations to user functions proven pure by semantic analysis and independently checked by IR and bytecode validators.
 - Added example programs for graph updates and pure helper composition in derives.

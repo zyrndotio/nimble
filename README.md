@@ -22,6 +22,9 @@ rules, tracks partial moves of named struct fields, and checks lexical
 shared/exclusive loans with control-flow-aware last-use expiration and lexical
 escape checks. Its limitations are documented in
 [Phase 5 ownership](docs/phase5-ownership.md).
+The VM caps accumulated `console.write` output at 1 MiB by default; embedders can
+set `vm::Config::max_output_bytes`. This does not bound heap allocation or make
+the VM a general-purpose sandbox; see [Phase 4](docs/phase4-bytecode.md).
 Use `nimble help` or `nimble --help` to list implemented commands, `nimble --version`
 to print the CLI version, and `nimble tokens examples/hello.nimble` to inspect
 the token stream.

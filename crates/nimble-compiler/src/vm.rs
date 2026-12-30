@@ -53,52 +53,79 @@ impl Value {
             Self::Reference { .. } => "reference",
         }
     }
-    fn display(&self) -> String {
+    fn append_display(&self, output: &mut String, max_bytes: usize) -> Result<(), ()> {
+        fn append(output: &mut String, value: &str, max_bytes: usize) -> Result<(), ()> {
+            let new_len = output.len().checked_add(value.len()).ok_or(())?;
+            if new_len > max_bytes {
+                return Err(());
+            }
+            output.push_str(value);
+            Ok(())
+        }
+        fn append_joined<'a>(
+            output: &mut String,
+            mut values: impl Iterator<Item = &'a Value>,
+            separator: &str,
+            max_bytes: usize,
+        ) -> Result<(), ()> {
+            if let Some(value) = values.next() {
+                value.append_display(output, max_bytes)?;
+                for value in values {
+                    append(output, separator, max_bytes)?;
+                    value.append_display(output, max_bytes)?;
+                }
+            }
+            Ok(())
+        }
         match self {
-            Self::Unit => "()".into(),
-            Self::Boolean(v) => v.to_string(),
-            Self::Integer(v) => v.to_string(),
-            Self::Float(v) => v.to_string(),
-            Self::Character(v) => v.to_string(),
-            Self::Text(v) => v.clone(),
-            Self::Struct { type_id, fields } => format!(
-                "struct#{type_id} {{ {} }}",
-                fields
-                    .iter()
-                    .map(|(n, v)| format!("{n}: {}", v.display()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            Self::Unit => append(output, "()", max_bytes),
+            Self::Boolean(v) => append(output, if *v { "true" } else { "false" }, max_bytes),
+            Self::Integer(v) => append(output, &v.to_string(), max_bytes),
+            Self::Float(v) => append(output, &v.to_string(), max_bytes),
+            Self::Character(v) => append(output, &v.to_string(), max_bytes),
+            Self::Text(v) => append(output, v, max_bytes),
+            Self::Struct { type_id, fields } => {
+                append(output, &format!("struct#{type_id} {{ "), max_bytes)?;
+                for (index, (name, value)) in fields.iter().enumerate() {
+                    if index > 0 {
+                        append(output, ", ", max_bytes)?;
+                    }
+                    append(output, name, max_bytes)?;
+                    append(output, ": ", max_bytes)?;
+                    value.append_display(output, max_bytes)?;
+                }
+                append(output, " }", max_bytes)
+            }
             Self::Enum {
                 type_id,
                 variant,
                 payload,
-            } => format!(
-                "enum#{type_id}::{variant}({})",
-                payload
-                    .iter()
-                    .map(Value::display)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Self::List(values) => format!(
-                "[{}]",
-                values
-                    .iter()
-                    .map(Value::display)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Self::Map(entries) => format!(
-                "{{{}}}",
-                entries
-                    .iter()
-                    .map(|(k, v)| format!("{}: {}", k.display(), v.display()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Self::Range { i64_start, i64_end } => format!("{i64_start}..{i64_end}"),
-            Self::Reference { .. } => "<reference>".into(),
+            } => {
+                append(output, &format!("enum#{type_id}::{variant}("), max_bytes)?;
+                append_joined(output, payload.iter(), ", ", max_bytes)?;
+                append(output, ")", max_bytes)
+            }
+            Self::List(values) => {
+                append(output, "[", max_bytes)?;
+                append_joined(output, values.iter(), ", ", max_bytes)?;
+                append(output, "]", max_bytes)
+            }
+            Self::Map(entries) => {
+                append(output, "{", max_bytes)?;
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        append(output, ", ", max_bytes)?;
+                    }
+                    key.append_display(output, max_bytes)?;
+                    append(output, ": ", max_bytes)?;
+                    value.append_display(output, max_bytes)?;
+                }
+                append(output, "}", max_bytes)
+            }
+            Self::Range { i64_start, i64_end } => {
+                append(output, &format!("{i64_start}..{i64_end}"), max_bytes)
+            }
+            Self::Reference { .. } => append(output, "<reference>", max_bytes),
         }
     }
 }
@@ -150,12 +177,15 @@ fn assign_projected(
 pub struct Config {
     pub fuel: u64,
     pub max_call_depth: usize,
+    /// Maximum UTF-8 bytes accumulated by `console.write` during VM execution.
+    pub max_output_bytes: usize,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             fuel: 1_000_000,
             max_call_depth: 1024,
+            max_output_bytes: 1_048_576,
         }
     }
 }
@@ -616,7 +646,20 @@ impl<'m> Vm<'m> {
                             if values.len() != 1 {
                                 return Err(self.error("console.write expects one argument", span));
                             }
-                            self.output.push_str(&values[0].display());
+                            let start = self.output.len();
+                            if values[0]
+                                .append_display(&mut self.output, self.config.max_output_bytes)
+                                .is_err()
+                            {
+                                self.output.truncate(start);
+                                return Err(self.error(
+                                    format!(
+                                        "console output byte limit exceeded ({} bytes)",
+                                        self.config.max_output_bytes
+                                    ),
+                                    span,
+                                ));
+                            }
                             Value::Unit
                         }
                     };
@@ -1294,5 +1337,32 @@ fn main() {}
             "{}",
             error.message
         );
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::Value;
+
+    #[test]
+    fn composite_values_keep_their_display_format() {
+        let value = Value::List(vec![
+            Value::Struct {
+                type_id: 7,
+                fields: vec![("name".into(), Value::Text("Nimble".into()))],
+            },
+            Value::Map(vec![(Value::Boolean(true), Value::Integer(2))]),
+        ]);
+        let mut output = String::new();
+        value.append_display(&mut output, 128).unwrap();
+        assert_eq!(output, "[struct#7 { name: Nimble }, {true: 2}]");
+    }
+
+    #[test]
+    fn oversized_nested_text_never_exceeds_the_formatting_budget() {
+        let value = Value::List(vec![Value::Text("x".repeat(1_000_000))]);
+        let mut output = String::new();
+        assert!(value.append_display(&mut output, 32).is_err());
+        assert!(output.len() <= 32);
     }
 }

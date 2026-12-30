@@ -62,3 +62,9 @@ Do not recommend a general or stable first release from this readiness state. An
 ## References within the checkout
 
 Evidence citations above use repository-relative source, test, documentation, and workflow paths. The attached master completion directive was reviewed as the acceptance baseline; GitHub workflow and release observations are explicitly date-bound.
+
+## Implementation follow-up — 2026-12-30
+
+The VM now caps accumulated `console.write` output using `vm::Config::max_output_bytes` (default 1 MiB). Formatting appends incrementally under that ceiling; an individual write that exceeds the remaining allowance returns a source-located runtime error and does not leave partial output. The limit is measured in UTF-8 bytes. Regressions cover exact-limit success, cumulative overflow, atomic rejection, UTF-8 accounting, and bounded nested-value formatting. This closes the unbounded-console-output gap only; it does not cap VM heap allocation, collection sizes, source/module size, or all host work, and does not make Nimble a general sandbox.
+
+Verification in this follow-up: `cargo fmt --all -- --check`, `cargo test --workspace` (132 tests), and `cargo clippy --workspace --all-targets -- -D warnings` passed. The earlier audit remains the evidence baseline for platform, package, and release claims; those broader gaps are not addressed by this change.

@@ -100,6 +100,7 @@ fn vm_reports_runtime_errors_and_execution_limits() {
         Config {
             fuel: 20,
             max_call_depth: 20,
+            max_output_bytes: Config::default().max_output_bytes,
         },
     )
     .unwrap();
@@ -108,6 +109,64 @@ fn vm_reports_runtime_errors_and_execution_limits() {
         .unwrap_err()
         .message
         .contains("execution fuel exhausted"));
+}
+
+#[test]
+fn vm_bounds_console_output_by_utf8_bytes_and_rolls_back_a_rejected_write() {
+    let exact = compile_bytecode(
+        "module exact_output\nuse standard.console\nfn main() { console.write(\"ab\")\nconsole.write(\"cd\") }",
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        &exact,
+        Config {
+            max_output_bytes: 4,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    vm.run_main().unwrap();
+    assert_eq!(vm.output(), "abcd");
+
+    let crossing = compile_bytecode(
+        "module crossing_output\nuse standard.console\nfn main() { console.write(\"abc\")\nconsole.write(\"def\") }",
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        &crossing,
+        Config {
+            max_output_bytes: 5,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let error = vm.run_main().unwrap_err();
+    assert!(error.message.contains("output byte limit exceeded"));
+    assert!(error.span.is_some());
+    assert_eq!(vm.output(), "abc", "a rejected write must be atomic");
+    assert!(vm.output().len() <= 5);
+}
+
+#[test]
+fn vm_output_limit_counts_utf8_bytes() {
+    let module = compile_bytecode(
+        "module unicode_output\nuse standard.console\nfn main() { console.write(\"é\") }",
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        &module,
+        Config {
+            max_output_bytes: 1,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    assert!(vm
+        .run_main()
+        .unwrap_err()
+        .message
+        .contains("output byte limit exceeded"));
+    assert!(vm.output().is_empty());
 }
 
 #[test]
