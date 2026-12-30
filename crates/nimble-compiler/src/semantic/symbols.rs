@@ -13,6 +13,8 @@ pub enum Global {
     Type(usize),
     /// Index into `Env::values`.
     Value(usize),
+    /// Index into `Env::graph_nodes`.
+    GraphNode(usize),
     /// `false` when the imported module does not exist.
     Module(bool),
 }

@@ -5,6 +5,7 @@ use crate::diagnostic::Diagnostic;
 use crate::semantic::collect::Env;
 use crate::semantic::symbols::Global;
 use crate::semantic::types::Ty;
+use crate::semantic::GraphNodeKind;
 use std::collections::HashSet;
 
 type GlobalCheckResult = (Vec<Vec<Node>>, super::ExpressionMap, super::ResolutionMap);
@@ -79,6 +80,152 @@ pub fn check_globals(
         }
     }
     (uses, expression_types, resolved_names)
+}
+
+/// Checks graph-owned state constants and pure derived expressions.
+pub fn check_graph_nodes(
+    program: &Program,
+    env: &Env,
+    errors: &mut Vec<Diagnostic>,
+) -> (
+    super::ExpressionMap,
+    super::ResolutionMap,
+    Vec<(usize, crate::diagnostic::Span)>,
+) {
+    let mut expression_types = std::collections::HashMap::new();
+    let mut resolved_names = std::collections::HashMap::new();
+    let mut derived_calls = Vec::new();
+    let mut id = 0;
+    for item in &program.items {
+        let (kind, name, expression) = match &item.kind {
+            ItemKind::State(state) => (GraphNodeKind::State, &state.name, &state.value),
+            ItemKind::Derive(derived) => (GraphNodeKind::Derived, &derived.name, &derived.value),
+            _ => continue,
+        };
+        let Some(node) = env.graph_nodes.get(id) else {
+            id += 1;
+            continue;
+        };
+        let expected = node.ty.clone().unwrap_or(Ty::Error);
+        if kind == GraphNodeKind::State && !is_constant_initializer(expression) {
+            errors.push(
+                Diagnostic::typing(
+                    "state initializer must be a literal constant",
+                    expression.span,
+                )
+                .help("initialize state with a literal supported by the constant model"),
+            );
+        }
+        if contains_reference(&expected, env, &mut HashSet::new()) {
+            errors.push(
+                Diagnostic::typing(
+                    "graph cells cannot store reference-containing values",
+                    name.span,
+                )
+                .help("store an owned value instead of a reference"),
+            );
+        }
+        let mut checker = Checker::new(env, errors);
+        checker.function = format!(
+            "{} `{}`",
+            if kind == GraphNodeKind::State {
+                "state"
+            } else {
+                "derived"
+            },
+            name.name
+        );
+        if kind == GraphNodeKind::Derived {
+            checker.graph_dependencies = Some(node.dependencies.iter().copied().collect());
+        }
+        let found = checker.expr(expression, Some(&expected)).ty;
+        checker.require(
+            &expected,
+            &found,
+            expression.span,
+            if kind == GraphNodeKind::State {
+                "state initializer"
+            } else {
+                "derived expression"
+            },
+        );
+        if contains_reference(&checker.infer.resolve(&found), env, &mut HashSet::new()) {
+            checker.type_error(
+                "graph expressions cannot produce reference-containing values",
+                expression.span,
+            );
+        }
+        checker.finish();
+        derived_calls.extend_from_slice(checker.derived_calls());
+        expression_types.extend(checker.resolved_expression_types());
+        resolved_names.extend(
+            checker
+                .resolved_names()
+                .iter()
+                .map(|(span, value)| (*span, *value)),
+        );
+        id += 1;
+    }
+    (expression_types, resolved_names, derived_calls)
+}
+
+fn is_constant_initializer(expression: &Expr) -> bool {
+    match &expression.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Char(_) => true,
+        ExprKind::Str(parts) => parts.iter().all(|part| matches!(part, StringPart::Text(_))),
+        _ => false,
+    }
+}
+
+fn contains_reference(ty: &Ty, env: &Env, seen: &mut HashSet<usize>) -> bool {
+    match ty {
+        Ty::Ref { .. } => true,
+        Ty::List(inner) | Ty::Range(inner) => contains_reference(inner, env, seen),
+        Ty::Array(inner, _) => contains_reference(inner, env, seen),
+        Ty::Map(key, value) => {
+            contains_reference(key, env, seen) || contains_reference(value, env, seen)
+        }
+        Ty::Named(id, args) => {
+            if args.iter().any(|arg| contains_reference(arg, env, seen)) {
+                return true;
+            }
+            if !seen.insert(*id) {
+                return false;
+            }
+            let definition = &env.types[*id];
+            let substitutions: Vec<_> = definition
+                .generics
+                .iter()
+                .cloned()
+                .zip(args.iter().cloned())
+                .collect();
+            let found = match &definition.shape {
+                crate::semantic::collect::Shape::Struct(fields) => {
+                    fields.iter().any(|(_, field)| {
+                        contains_reference(&field.substitute(&substitutions), env, seen)
+                    })
+                }
+                crate::semantic::collect::Shape::Enum(variants) => {
+                    variants.iter().any(|(_, fields)| {
+                        fields.iter().any(|field| {
+                            contains_reference(&field.substitute(&substitutions), env, seen)
+                        })
+                    })
+                }
+            };
+            seen.remove(id);
+            found
+        }
+        Ty::Integer
+        | Ty::Float
+        | Ty::Boolean
+        | Ty::Character
+        | Ty::Text
+        | Ty::Unit
+        | Ty::Param(_)
+        | Ty::Var(_)
+        | Ty::Error => false,
+    }
 }
 
 /// Rejects `let a = g()` where `g` reads `a`. Direct cycles between values are

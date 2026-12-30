@@ -9,6 +9,8 @@ pub fn validate(program: &Program) -> Vec<Diagnostic> {
         ItemKind::Function(f) => &f.name,
         ItemKind::Struct { name, .. } | ItemKind::Enum { name, .. } => name,
         ItemKind::Binding(b) => &b.name,
+        ItemKind::State(state) => &state.name,
+        ItemKind::Derive(derived) => &derived.name,
     });
     unique("declaration", declarations, &mut errors);
 
@@ -30,7 +32,7 @@ pub fn validate(program: &Program) -> Vec<Diagnostic> {
                 unique("type parameter", generics.iter(), &mut errors);
                 unique("variant", variants.iter().map(|v| &v.name), &mut errors);
             }
-            ItemKind::Binding(_) => {}
+            ItemKind::Binding(_) | ItemKind::State(_) | ItemKind::Derive(_) => {}
         }
     }
     errors

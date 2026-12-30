@@ -24,8 +24,14 @@ escape checks. Its limitations are documented in
 [Phase 5 ownership](docs/phase5-ownership.md).
 Mutable struct fields and list/array elements can be assigned through the
 validated IR, bytecode, and VM pipeline. Map index assignment remains rejected.
-Relationship behavior and asynchronous execution are not implemented. See
-[Phase 4 architecture](docs/phase4-bytecode.md) for VM scope and limitations.
+The Phase 6 ROP foundation adds module-level `state` and `derive` declarations,
+explicit `depends (...)` lists, lazy derived-value caching, and transitive cache
+invalidation via `update`. Phase 7 allows derivations to call user functions
+only when the compiler and independent IR/bytecode verifiers prove them pure.
+Run `examples/rop.nimble` and `examples/rop_helpers.nimble` to see both paths.
+Automatic dependency inference and asynchronous execution remain future work.
+See [the Phase 6/7 design and limitations](docs/phase6-rop.md) and
+[Phase 4 architecture](docs/phase4-bytecode.md) for VM scope.
 The current implementation audit and Phase 5.4 status are in
 [the project audit](docs/project-audit-phase5.4.md).
 Type and conversion rules:

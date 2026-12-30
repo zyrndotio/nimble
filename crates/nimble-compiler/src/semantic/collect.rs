@@ -2,10 +2,12 @@
 use super::builtins;
 use super::symbols::{closest, Global};
 use super::types::Ty;
+use super::GraphNodeKind;
 use crate::ast::*;
 use crate::diagnostic::{Diagnostic, Span};
 use crate::validate::unique;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 pub struct TypeDef {
     pub name: String,
@@ -30,6 +32,14 @@ pub struct Value {
     pub ty: Option<Ty>,
 }
 
+pub struct GraphNode {
+    pub name: String,
+    pub kind: GraphNodeKind,
+    pub ty: Option<Ty>,
+    pub dependencies: Vec<usize>,
+    pub span: Span,
+}
+
 #[derive(Default)]
 pub struct Env {
     pub globals: HashMap<String, Global>,
@@ -39,6 +49,8 @@ pub struct Env {
     pub functions: Vec<Signature>,
     /// In the order the bindings appear in the program.
     pub values: Vec<Value>,
+    /// In the order graph cells appear in the program.
+    pub graph_nodes: Vec<GraphNode>,
 }
 
 impl Env {
@@ -239,7 +251,7 @@ pub fn collect(program: &Program, errors: &mut Vec<Diagnostic>) -> Env {
     }
 
     // Register every name before resolving any type, so order does not matter.
-    let (mut functions, mut values) = (0, 0);
+    let (mut functions, mut values, mut graph_nodes) = (0, 0, 0);
     for item in &program.items {
         let (name, global) = match &item.kind {
             ItemKind::Function(f) => {
@@ -249,6 +261,30 @@ pub fn collect(program: &Program, errors: &mut Vec<Diagnostic>) -> Env {
             ItemKind::Binding(b) => {
                 values += 1;
                 (&b.name, Global::Value(values - 1))
+            }
+            ItemKind::State(state) => {
+                let id = graph_nodes;
+                graph_nodes += 1;
+                env.graph_nodes.push(GraphNode {
+                    name: state.name.name.clone(),
+                    kind: GraphNodeKind::State,
+                    ty: None,
+                    dependencies: Vec::new(),
+                    span: state.name.span,
+                });
+                (&state.name, Global::GraphNode(id))
+            }
+            ItemKind::Derive(derived) => {
+                let id = graph_nodes;
+                graph_nodes += 1;
+                env.graph_nodes.push(GraphNode {
+                    name: derived.name.name.clone(),
+                    kind: GraphNodeKind::Derived,
+                    ty: None,
+                    dependencies: Vec::new(),
+                    span: derived.name.span,
+                });
+                (&derived.name, Global::GraphNode(id))
             }
             ItemKind::Struct { name, generics, .. } | ItemKind::Enum { name, generics, .. } => {
                 env.types.push(TypeDef {
@@ -262,7 +298,7 @@ pub fn collect(program: &Program, errors: &mut Vec<Diagnostic>) -> Env {
         declare(&mut env, name, global, errors);
     }
 
-    let mut next_type = 0;
+    let (mut next_type, mut next_graph_node) = (0, 0);
     for item in &program.items {
         match &item.kind {
             ItemKind::Struct {
@@ -327,10 +363,89 @@ pub fn collect(program: &Program, errors: &mut Vec<Diagnostic>) -> Env {
                         .map(|t| env.resolve_type(t, &[], b.name.span, errors));
                 env.values.push(Value { kind: b.kind, ty });
             }
+            ItemKind::State(state) => {
+                let ty = env.resolve_type(&state.ty, &[], state.name.span, errors);
+                env.graph_nodes[next_graph_node].ty = Some(ty);
+                next_graph_node += 1;
+            }
+            ItemKind::Derive(derived) => {
+                let ty = env.resolve_type(&derived.ty, &[], derived.name.span, errors);
+                let mut dependencies = Vec::new();
+                let mut seen = HashSet::new();
+                for dependency in &derived.dependencies {
+                    if !seen.insert(dependency.name.as_str()) {
+                        errors.push(Diagnostic::name(
+                            format!("duplicate dependency `{}`", dependency.name),
+                            dependency.span,
+                        ));
+                        continue;
+                    }
+                    match env.globals.get(&dependency.name) {
+                        Some(Global::GraphNode(id)) => dependencies.push(*id),
+                        Some(_) => errors.push(Diagnostic::name(
+                            format!("`{}` is not a graph cell", dependency.name),
+                            dependency.span,
+                        )),
+                        None => errors.push(Diagnostic::name(
+                            format!("undefined graph dependency `{}`", dependency.name),
+                            dependency.span,
+                        )),
+                    }
+                }
+                let node = &mut env.graph_nodes[next_graph_node];
+                node.ty = Some(ty);
+                node.dependencies = dependencies;
+                next_graph_node += 1;
+            }
         }
     }
+    reject_graph_cycles(&env, errors);
     reject_endless_types(&mut env, errors);
     env
+}
+
+fn reject_graph_cycles(env: &Env, errors: &mut Vec<Diagnostic>) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        New,
+        Open,
+        Done,
+    }
+    let mut states = vec![State::New; env.graph_nodes.len()];
+    for root in 0..env.graph_nodes.len() {
+        if env.graph_nodes[root].kind != GraphNodeKind::Derived || states[root] == State::Done {
+            continue;
+        }
+        let mut stack = vec![(root, 0)];
+        while let Some((index, next)) = stack.pop() {
+            if states[index] == State::Done || (next == 0 && states[index] == State::Open) {
+                continue;
+            }
+            states[index] = State::Open;
+            if let Some(&dependency) = env.graph_nodes[index].dependencies.get(next) {
+                stack.push((index, next + 1));
+                if env.graph_nodes[dependency].kind != GraphNodeKind::Derived {
+                    continue;
+                }
+                match states[dependency] {
+                    State::New => stack.push((dependency, 0)),
+                    State::Open => {
+                        let node = &env.graph_nodes[dependency];
+                        errors.push(
+                            Diagnostic::name(
+                                format!("cyclic relationship dependency involving `{}`", node.name),
+                                node.span,
+                            )
+                            .help("break the derived-cell dependency cycle"),
+                        );
+                    }
+                    State::Done => {}
+                }
+            } else {
+                states[index] = State::Done;
+            }
+        }
+    }
 }
 
 /// Reports types that always contain themselves, so no value could be built.

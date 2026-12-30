@@ -105,6 +105,7 @@ fn validator_rejects_missing_terminator_and_call_target() {
             }],
         }],
         globals: vec![],
+        graph_nodes: vec![],
         types: vec![],
     };
     let errors = ir::validate(&module);
@@ -175,6 +176,7 @@ fn validator_rejects_undefined_temporaries_and_non_dominating_join_uses() {
             ],
         }],
         globals: vec![],
+        graph_nodes: vec![],
         types: vec![],
     };
     let errors = ir::validate(&module);
@@ -251,6 +253,7 @@ fn validator_checks_call_and_return_types_and_local_references() {
             },
         ],
         globals: vec![],
+        graph_nodes: vec![],
         types: vec![],
     };
     let errors = ir::validate(&module);

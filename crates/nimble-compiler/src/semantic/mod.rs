@@ -50,12 +50,27 @@ pub struct TypeInfo {
     pub shape: TypeShapeInfo,
     pub span: Span,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphNodeKind {
+    State,
+    Derived,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphNodeInfo {
+    pub id: usize,
+    pub name: String,
+    pub kind: GraphNodeKind,
+    pub ty: Ty,
+    pub dependencies: Vec<usize>,
+    pub span: Span,
+}
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AnalysisInfo {
     pub expression_types: HashMap<Span, Ty>,
     pub functions: Vec<FunctionInfo>,
     pub globals: Vec<GlobalInfo>,
     pub types: Vec<TypeInfo>,
+    pub graph_nodes: Vec<GraphNodeInfo>,
     pub resolved_names: HashMap<Span, check::ResolvedIdentifier>,
 }
 
@@ -150,6 +165,21 @@ pub fn analyze_with_info(program: &Program) -> (Vec<Diagnostic>, AnalysisInfo) {
                         })
                     })
                     .collect();
+                let graph_nodes = env
+                    .graph_nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, node)| {
+                        Some(GraphNodeInfo {
+                            id,
+                            name: node.name.clone(),
+                            kind: node.kind,
+                            ty: node.ty.clone()?,
+                            dependencies: node.dependencies.clone(),
+                            span: node.span,
+                        })
+                    })
+                    .collect();
                 (
                     errors,
                     AnalysisInfo {
@@ -157,6 +187,7 @@ pub fn analyze_with_info(program: &Program) -> (Vec<Diagnostic>, AnalysisInfo) {
                         functions,
                         globals,
                         types,
+                        graph_nodes,
                         resolved_names,
                     },
                 )

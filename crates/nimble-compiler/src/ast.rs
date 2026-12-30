@@ -39,6 +39,8 @@ pub enum ItemKind {
         variants: Vec<Variant>,
     },
     Binding(Binding),
+    State(State),
+    Derive(Derive),
 }
 
 #[derive(Debug)]
@@ -94,8 +96,27 @@ pub struct Binding {
 }
 
 #[derive(Debug)]
+pub struct State {
+    pub name: Ident,
+    pub ty: Type,
+    pub value: Expr,
+}
+
+#[derive(Debug)]
+pub struct Derive {
+    pub name: Ident,
+    pub ty: Type,
+    pub dependencies: Vec<Ident>,
+    pub value: Expr,
+}
+
+#[derive(Debug)]
 pub enum Stmt {
     Binding(Binding),
+    Update {
+        name: Ident,
+        value: Expr,
+    },
     Assign {
         target: Expr,
         value: Expr,
