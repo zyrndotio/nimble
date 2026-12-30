@@ -26,5 +26,7 @@ result types, calls, writes, returns, collection and aggregate operations,
 terminators, and control-flow targets. SSA temporary uses must be defined in
 the same block before use or be dominated by their defining block. Local
 initialization is checked with a must-analysis over CFG predecessors, including
-joins. Iterator operations are explicit IR instructions for a future backend.
-There is no bytecode or execution engine.
+joins. Iterator operations are explicit IR instructions. Phase 4 implements
+bytecode generation, verification, and VM execution for the supported subset;
+see [the Phase 4 architecture](phase4-bytecode.md). Unsupported IR operations
+still produce source-located diagnostics rather than being silently skipped.

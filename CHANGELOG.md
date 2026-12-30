@@ -1,0 +1,19 @@
+# Changelog
+
+All notable Nimble changes are recorded here. There are no published releases yet; entries remain under `Unreleased` until the project owner approves a versioned release.
+
+## Unreleased
+
+### Added
+
+- Added module-level `state` and `derive` declarations, explicit dependency lists, lazy derived-value caching, and transitive invalidation through `update`.
+- Added verified calls from derived computations to user functions proven pure by semantic analysis and independently checked by IR and bytecode validators.
+- Added example programs for graph updates and pure helper composition in derives.
+
+### Changed
+
+- Completed Phase 5.4 ownership analysis for `each` loop back edges, zero-iteration paths, and projected global borrow rejection; the 32-test ownership suite passes.
+
+### Known limitations
+
+- Nimble project/package management, multi-file module loading, a broad standard library, FFI, native code generation, installers, and non-Linux platform CI are not implemented or verified. See [the project audit](docs/NIMBLE_PROJECT_AUDIT.md).

@@ -12,7 +12,7 @@ cargo run -p nimble-cli -- check examples/hello.nimble
 cargo run -p nimble-cli -- ir examples/hello.nimble
 cargo run -p nimble-cli -- bytecode examples/hello.nimble
 cargo run -p nimble-cli -- run examples/hello.nimble
-cargo install --path crates/nimble-cli   # then: nimble check hello.nimble
+cargo install --path crates/nimble-cli   # then: nimble check examples/hello.nimble
 ```
 
 `nimble check` parses, resolves names and type checks. `nimble ir` prints
@@ -33,7 +33,9 @@ Automatic dependency inference and asynchronous execution remain future work.
 See [the Phase 6/7 design and limitations](docs/phase6-rop.md) and
 [Phase 4 architecture](docs/phase4-bytecode.md) for VM scope.
 The current implementation audit and Phase 5.4 status are in
-[the project audit](docs/project-audit-phase5.4.md).
+[the project audit](docs/NIMBLE_PROJECT_AUDIT.md); the prior Phase 5.4 report is
+retained as a historical snapshot. See the [changelog](CHANGELOG.md) for the
+current unreleased work.
 Type and conversion rules:
 `docs/phase2-semantics.md`.
 

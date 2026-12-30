@@ -65,10 +65,12 @@ current struct, enum, list/map, indexing, and reference subset.
 ## Limitations and later phases
 
 There is no binary bytecode serialization, external bytecode loader, optimizer,
-garbage collector, relationship runtime, reactive dependency tracking, async
-execution, or native backend. Static ownership checks are described in
-`phase5-ownership.md`; the VM itself does not enforce borrow rules. Runtime map storage is
-a deterministic linear list of key/value pairs rather than a hash table.
-Iterator lowering currently covers the checked range/list subset. These
-constraints are explicit; unsupported IR is not skipped. Phase 6 owns the
-Relationship-Oriented Programming runtime.
+garbage collector, async execution, or native backend. Phase 6 adds a statically
+declared ROP graph with explicit dependencies, lazy caching, and invalidation;
+Phase 7 allows verified pure helper calls in derives. Dynamic dependency
+capture and mutable projections remain future work; see
+[`phase6-rop.md`](phase6-rop.md). Static ownership checks are described in
+`phase5-ownership.md`; the VM itself does not enforce borrow rules. Runtime map
+storage is a deterministic linear list of key/value pairs rather than a hash
+table. Iterator lowering currently covers the checked range/list subset. These
+constraints are explicit; unsupported IR is not skipped.

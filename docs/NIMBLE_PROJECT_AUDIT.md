@@ -1,0 +1,64 @@
+# Nimble project readiness audit
+
+**Recommendation: Nimble is not ready for a general or stable first release.** The audited checkout is a working Rust compiler-and-VM prototype with implemented Phase 6 graph semantics and Phase 7 pure-helper checks. The attached completion directive sets a broad first-release target, but the language subset, project tooling, distribution, and cross-platform evidence remain far short of it. A clearly labeled experimental source release is more defensible after the owner selects a license and the release scope is stated accurately.
+
+## Checkout and evidence state
+
+The audited source revision is `ac60014652fb9f918291b990b67f9684a5b64fbb` (`ac60014`), now fast-forwarded onto `main`. The repository is a Rust 2021 Cargo workspace containing `nimble-compiler` and `nimble-cli`; `Cargo.lock` lists those two packages and no third-party dependencies (`Cargo.toml`, `crates/nimble-compiler/Cargo.toml`, `crates/nimble-cli/Cargo.toml`).
+
+The lead run executed `cargo test` successfully: 124 tests passed across the CLI (10), VM graph tests (5), frontend (18), IR (9), ownership (32), Phase 4 (13), Phase 6/7 integration (9), and semantic (28) targets. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `git diff --check` also passed. CLI `check`, `ir`, `bytecode`, and `run` succeeded for `hello.nimble`, `rop.nimble`, and `rop_helpers.nimble`. A separate GitHub Actions run for this revision is recorded in the CI findings below.
+
+## Phase status
+
+| Phase | Status at audited revision | Evidence and boundary |
+|---|---|---|
+| 5.4 ownership | Implemented and verified against the recorded Phase 5.4 regression scope. | `crates/nimble-compiler/src/ownership.rs::Stmt::Each`, `is_statically_empty_range`, `reference_liveness`, `global_place_root`; the full workspace run passed all 32 ownership tests, including zero-iteration, back-edge, reinitialization, borrow, and projected-global cases. The older `docs/project-audit-phase5.4.md` predates that verification and is now historical. |
+| 6 graph semantics (ROP) | Implemented as a static, single-module graph with explicit dependencies, state updates, cached derived values, lazy transitive invalidation, and graph validation. | Parser/semantic/IR/bytecode/VM paths in `crates/nimble-compiler/src/parser.rs`, `semantic/collect.rs`, `semantic/check/globals.rs`, `ir.rs`, `bytecode.rs`, and `vm.rs`. The full workspace run passed 9 Phase 6/7 integration tests and all 5 VM graph tests. |
+| 7 pure derive helpers | Implemented source eligibility analysis and independent transitive purity checks in IR and bytecode verification. Source rules are more restrictive than verifier rules in some cases. | `semantic/check/mod.rs::transitive_pure_functions`, `Checker::purity_facts`, `ir.rs::ir_pure_functions`, `bytecode.rs::bytecode_pure_functions`; the full workspace run passed `ir_and_bytecode_verifiers_reject_transitively_impure_derive_helpers` and `derived_cells_call_transitively_pure_helpers_and_recompute_after_updates`. |
+
+## Implemented architecture and language boundary
+
+The compiler pipeline is lexer → parser/AST → semantic and type checking → static ownership analysis → typed IR lowering and validation → in-memory bytecode generation and validation → custom VM execution (`crates/nimble-compiler/src/lib.rs::analyze_with_info`, `compile_bytecode`; `crates/nimble-compiler/src/ir.rs`; `bytecode.rs`; `vm.rs`). The parser supports a useful but intentionally partial language. It includes functions and generics, structs/enums, references, collections, control flow, and ROP syntax. Reserved or parsed constructs may still be unsupported by semantic analysis or lowering. Semantic acceptance also does not guarantee backend support: interpolation and some nonliteral global initializers cannot be lowered (`docs/phase3-ir.md`; `tests/ir.rs::unsupported_constructs_report_source_diagnostic`).
+
+Ownership is a static analysis gate on normal compile/run routes, not runtime borrow enforcement or a full resource-lifetime system. The VM uses owned/cloned aggregate values and frame-scoped references; it provides no Nimble deterministic destruction or destructor guarantee (`crates/nimble-compiler/src/ownership.rs`; `vm.rs::Value`; `docs/phase5-ownership.md`). The language lacks general lifetime annotations, aggregate/global/collection reference storage, and some partial-move cases. The ROP graph is statically declared and single-module; it has no dynamic dependency capture, observers, async/eager scheduler, node handles, or projected graph updates (`docs/phase6-rop.md`; `semantic/check/globals.rs::check_graph_nodes`; `vm.rs::read_graph`, `update_graph`).
+
+## CLI, modules, standard library, and packaging
+
+The `nimble` CLI implements `check`, `tokens`, `ast`, `ir`, `bytecode`, and `run` (`crates/nimble-cli/src/main.rs::run`). `check` accepts multiple paths but analyzes each source independently. `ast` performs parsing/structural validation without requiring semantic validity; `ir`, `bytecode`, and `run` use semantic analysis and the compiler pipeline. CLI tests cover the primary check, AST, IR, bytecode, and VM workflows (`crates/nimble-cli/tests/cli.rs`), but the notes identify no direct CLI integration test for `tokens`, `--help`, or `--version`.
+
+Module support is limited to one source file and one recognized import, `standard.console`; there is no source-file loader or dependency resolver. `console.write(value)` is the only built-in function (`crates/nimble-compiler/src/semantic/collect.rs::collect`; `semantic/check/expr.rs::Checker::write`; `semantic/builtins.rs`). Built-in type names and collection types do not constitute a broad standard library. There is no Nimble project manifest, package registry, dependency specification, scaffolding, formatter, language-level test runner, package installation, or publishing command. Cargo build/install operates on the Rust compiler and CLI, not on Nimble projects (`crates/nimble-cli/src/main.rs`; root `Cargo.toml`; `README.md`).
+
+## Interop, native backend, performance, and security
+
+No Nimble FFI or native-code backend is implemented. There are no `extern` declarations, bindings, native compiler dependencies, `build.rs`, or C/C++ sources in the audited checkout. Nimble source becomes verified in-memory bytecode for the custom VM; bytecode has no persisted format, loader, optimizer, or native backend (`crates/nimble-compiler/src/lib.rs::compile_bytecode`; `docs/phase4-bytecode.md`). No benchmark harness or measured performance result is present, so speed or comparative-performance claims are unsupported.
+
+Validation boundaries include parser depth/chain/error caps, semantic expression-depth limits, IR and bytecode validation, and bytecode validation again at `Vm::new` (`parser.rs::MAX_DEPTH`, `MAX_CHAIN`, `MAX_ERRORS`; `semantic/check/mod.rs::MAX_EXPR_DEPTH`; `ir::validate`; `bytecode::validate`; `vm.rs::Vm::new`). Default VM limits are 1,000,000 instructions of fuel and a call depth of 1,024 (`vm.rs::Config`). These limits do not bound source/module size, heap allocation, collection sizes, output growth, or all host work. The full workspace suite above passed, including targeted malformed-input and malformed-bytecode regression tests in `tests/frontend.rs`, `tests/semantic.rs`, `tests/ir.rs`, and `tests/phase4.rs`; these tests are not fuzzing or a general sandbox assurance.
+
+## CI, platforms, and distribution
+
+The checked-in `.github/workflows/ci.yml` runs formatting, Clippy with warnings denied, and `cargo test --workspace` on one `ubuntu-latest` runner for pushes and pull requests to `main`. The CI audit records a successful Actions run for commit `ac60014652fb9f918291b990b67f9684a5b64fbb` (run `52685276203`). This is Linux CI evidence for that revision; there is no platform matrix or evidence of Windows, macOS, alternate architecture, or cross-target testing.
+
+The CI notes report that read-only GitHub API checks found no tags or releases at audit time and that repository downloads were disabled. No installer, release asset, package-manager integration, or automated release publication was found in the checkout. Those GitHub/API observations are time-bound; no platform-support policy or release/distribution guide is documented.
+
+## Documentation, examples, and tests
+
+The documentation has been corrected in this audit update where source findings contradicted current behavior: Phase 3/4 descriptions now acknowledge the bytecode VM and ROP; the old Phase 5.4 audit is explicitly historical; Phase 6/7 docs clarify direct derive reads of immutable ordinary globals versus helper restrictions; and README now links this report and uses the valid installed-CLI example path. `docs/phase1-grammar.md` previously listed `?` as supported even though `docs/phase2-semantics.md` says it is rejected; this update removes that contradiction. Remaining documentation work includes resolving provisional language decisions, expanding a consolidated specification and user/release guides, and keeping the audit current as implementation proceeds.
+
+The docs/examples audit reports that all 18 `examples/*.nimble` files were checked using the existing `target/debug/nimble` binary. It reports 12 positive examples passing `check`, six intentional negative examples failing in expected categories, and the runnable subset executing. In particular, `examples/rop.nimble` printed `2244` and `examples/rop_helpers.nimble` printed `79`. That particular inventory used the existing binary; separately, the lead run recorded above rebuilt/exercised the workspace and verified the principal hello and ROP examples through `check`, `ir`, `bytecode`, and `run`.
+
+## Prioritized release blockers
+
+1. **Map the master directive into verifiable work.** The directive sets a broad first-stable-release target spanning compiler/runtime, ROP, standard library, interoperability, platforms, packaging, documentation, and release automation. Create an evidence-backed, sequenced roadmap and distinguish required first-release scope from later work without silently weakening its criteria.
+2. **Resolve licensing and release ownership.** The root lacks a `LICENSE`/`COPYING` file, and crate manifests omit license metadata (`crates/nimble-compiler/Cargo.toml`, `crates/nimble-cli/Cargo.toml`). Establish the license and release policy before distributing the project. A new `CHANGELOG.md` now records unreleased changes, but a supported-platform policy and versioned release notes remain outstanding.
+3. **Complete user and language documentation.** The Phase 3/4/5.4/6/7 and README inconsistencies identified in this audit have been corrected or clearly labeled historical. Remaining work is to settle provisional language decisions and produce accurate consolidated language, installation, CLI, standard-library, package, FFI, platform, troubleshooting, and release documentation; do not claim implementation based on documentation alone.
+4. **Specify the product boundary.** A general-purpose language release would need a clear decision on single-file-only compilation, `standard.console` as the sole module, absent package/project tooling, unsupported syntax/lowering, and absence of native compilation or FFI. Do not market these as implemented features.
+5. **Set a release verification and distribution path.** The recorded CI pass is Ubuntu-only and no project-provided binaries/installers or publication workflow exist. The local full suite and quality gates passed on this revision, but they do not establish Windows/macOS support or an installation path. Add and verify supported platform builds, artifact production, and installation steps before a general release.
+6. **State runtime safety limits accurately.** Document that the VM is not a general sandbox, ownership is statically checked only on compiler paths, and fuel does not bound memory or all host work. Add resource constraints or narrow trust claims before encouraging execution of untrusted Nimble source.
+
+## Release recommendation
+
+Do not recommend a general or stable first release from this readiness state. An experimental 0.x source release could be considered after a license is selected, the intended scope is stated, remaining user-facing documentation is completed, and the workspace verification is reproducibly checked. Describe it as a single-file compiler/VM prototype with a partial language, limited built-ins, and static ROP—not as a complete language toolchain. No release completion claim should rely on documentation alone when implementation, test execution, or distribution evidence is absent.
+
+## References within the checkout
+
+Evidence citations above use repository-relative source, test, documentation, and workflow paths. The attached master completion directive was reviewed as the acceptance baseline; GitHub workflow and release observations are explicitly date-bound.

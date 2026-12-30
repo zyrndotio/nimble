@@ -1,4 +1,9 @@
-# Nimble project audit and Phase 5.4 status
+# Nimble project audit and Phase 5.4 status — historical snapshot
+
+> This audit records the repository at `99587e9` and is retained for history.
+> Its statements that Phase 5.4 is unverified and Phase 6 is not implemented
+> have been superseded. The current source, tests, and release-readiness review
+> are tracked in [the current project audit](NIMBLE_PROJECT_AUDIT.md).
 
 ## Current status
 

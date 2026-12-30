@@ -4,12 +4,13 @@
 `module`, `use ... as`, `public`/`private`, `const`/`let`/`var`, `fn` (with generics),
 `type`, `enum` (with payloads), `&T`/`&mut T`, `give`, `when`/`otherwise [when]`,
 `while`, `each ... in`, module-level `state`/`derive`, `depends (...)`, `update`,
-assignment, calls, fields, indexing, `?`, list/map/struct
+assignment, calls, fields, indexing, list/map/struct
 literals, ranges, string interpolation, character literals, comments.
 
 ## Not yet supported (rejected with an error)
-`system rule on emit event output run match async await spawn unsafe` and lifetime
-annotations. Relationship cells are described in [Phase 6](phase6-rop.md).
+`?` propagation (there are no `Result` or `Option` built-ins), `system rule on emit
+event output run match async await spawn unsafe`, and lifetime annotations.
+Relationship cells are described in [Phase 6](phase6-rop.md).
 
 ## Provisional decisions (not in LDS 0.1.0; need approval)
 1. A new line ends a statement, except inside `()` `[]`, after a trailing operator,

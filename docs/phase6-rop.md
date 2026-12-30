@@ -79,9 +79,10 @@ computation call an effectful function. Helper execution uses ordinary VM
 frames and shares the normal instruction fuel budget.
 
 Derived expressions still use explicit dependencies. They may also use literals,
-immutable local values, graph reads, and the existing pure expression
-operators/constructors supported by IR. Update right-hand sides use normal
-expression checking and are evaluated before the state cell changes.
+immutable local values, graph reads, immutable ordinary globals, and the existing
+pure expression operators/constructors supported by IR. Helpers follow the
+stricter policy above and cannot read ordinary globals. Update right-hand sides
+use normal expression checking and are evaluated before the state cell changes.
 
 ## Runtime graph, update, and invalidation
 
