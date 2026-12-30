@@ -22,6 +22,9 @@ rules, tracks partial moves of named struct fields, and checks lexical
 shared/exclusive loans with control-flow-aware last-use expiration and lexical
 escape checks. Its limitations are documented in
 [Phase 5 ownership](docs/phase5-ownership.md).
+Use `nimble help` or `nimble --help` to list implemented commands, `nimble --version`
+to print the CLI version, and `nimble tokens examples/hello.nimble` to inspect
+the token stream.
 Mutable struct fields and list/array elements can be assigned through the
 validated IR, bytecode, and VM pipeline. Map index assignment remains rejected.
 The Phase 6 ROP foundation adds module-level `state` and `derive` declarations,
@@ -35,7 +38,8 @@ See [the Phase 6/7 design and limitations](docs/phase6-rop.md) and
 The current implementation audit and Phase 5.4 status are in
 [the project audit](docs/NIMBLE_PROJECT_AUDIT.md); the prior Phase 5.4 report is
 retained as a historical snapshot. See the [changelog](CHANGELOG.md) for the
-current unreleased work.
+current unreleased work and the [first-release roadmap](docs/roadmap.md) for
+sequenced implementation and verification gates.
 Type and conversion rules:
 `docs/phase2-semantics.md`.
 

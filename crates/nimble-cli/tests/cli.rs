@@ -36,6 +36,32 @@ fn usage_and_io_errors_exit_with_2() {
 }
 
 #[test]
+fn help_and_version_commands_succeed() {
+    for command in ["help", "--help"] {
+        let (code, stdout, stderr) = nimble(&[command]);
+        assert_eq!(code, 0, "{command}: {stderr}");
+        assert!(stderr.is_empty());
+        assert!(stdout.contains("nimble check <file.nimble>"));
+        assert!(stdout.contains("nimble help"));
+    }
+
+    let (code, stdout, stderr) = nimble(&["--version"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.is_empty());
+    assert!(stdout.starts_with("nimble "));
+}
+
+#[test]
+fn tokens_command_prints_the_lexed_token_stream() {
+    let (code, stdout, stderr) = nimble(&["tokens", "hello.nimble"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("Module"));
+    assert!(stdout.contains("Ident(\"hello\")"));
+    assert!(stdout.contains("Fn"));
+}
+
+#[test]
 fn check_reports_every_semantic_error() {
     let (code, stdout, stderr) = nimble(&["check", "type_errors.nimble"]);
     assert_eq!(code, 1);

@@ -8,6 +8,7 @@ const USAGE: &str = "Usage:
   nimble ir <file.nimble>         lower and print validated IR
   nimble bytecode <file.nimble>   print verified bytecode
   nimble run <file.nimble>        execute the program in the Nimble VM
+  nimble help                     print this help
   nimble --version";
 
 fn main() -> ExitCode {
@@ -17,7 +18,7 @@ fn main() -> ExitCode {
             println!("nimble {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some((flag, [])) if flag == "--help" => {
+        Some((flag, [])) if flag == "--help" || flag == "help" => {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
